@@ -61,7 +61,8 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y fonts-noto-core ffmpeg
-          pip install edge-tts moviepy==1.0.3 pillow numpy requests google-api-python-client google-auth-oauthlib
+          pip install --upgrade edge-tts
+          pip install moviepy==1.0.3 pillow numpy requests google-api-python-client google-auth-oauthlib
       - name: Generate and Publish Video
         env:
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
@@ -150,7 +151,7 @@ def ensure_workflow_synced():
         if current.strip() != WORKFLOW_YAML.strip():
             with open(WORKFLOW_FILE, "w", encoding="utf-8") as f:
                 f.write(WORKFLOW_YAML)
-            print("Workflow schedule synced automatically (3 times a day on Mon/Wed/Fri).")
+            print("Workflow schedule synced automatically.")
     except Exception as e:
         print("Workflow sync note:", e)
 
@@ -228,7 +229,11 @@ def extract_json_object(text):
 
 
 def call_gemini_json(prompt, api_key, slot_key):
-    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    models = [
+        "gemini-3.0-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash-lite",
+    ]
     base = "https://generativelanguage.googleapis.com/v1beta/models"
     if not api_key:
         return None
@@ -240,13 +245,13 @@ def call_gemini_json(prompt, api_key, slot_key):
             res_json = r.json()
             if "candidates" not in res_json:
                 print(f"[{slot_key}] {model} error:", res_json)
-                time.sleep(5)
+                time.sleep(3)
                 continue
             raw_text = res_json["candidates"][0]["content"]["parts"][0]["text"].strip()
             return extract_json_object(raw_text)
         except Exception as e:
             print(f"[{slot_key}] {model} parse/network error:", e)
-            time.sleep(5)
+            time.sleep(3)
     return None
 
 
@@ -446,8 +451,19 @@ def make_fast_scene_clip(img_path, duration, shift_left=True):
 
 
 async def generate_scene_audio(text, voice_name, out_path):
-    comm = edge_tts.Communicate(text, voice_name, rate="+0%", pitch="+0Hz")
-    await comm.save(out_path)
+    voices_to_try = [voice_name, "en-US-GuyNeural", "en-GB-RyanNeural"]
+    for attempt in range(4):
+        v = voices_to_try[attempt % len(voices_to_try)]
+        try:
+            comm = edge_tts.Communicate(text, v, rate="+0%", pitch="+0Hz")
+            await comm.save(out_path)
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+                await asyncio.sleep(0.4)
+                return True
+        except Exception as e:
+            print(f"TTS retry {attempt + 1}/4 ({v}):", e)
+            await asyncio.sleep(2 + attempt * 2)
+    raise RuntimeError("TTS failed after 4 retries")
 
 
 def generate_epic_bgm(duration, fps=44100):
