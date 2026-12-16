@@ -1,0 +1,26 @@
+{
+  "morning": {
+    "series_title": "Blade of the Azure Abyss",
+    "hero_appearance": "Seventeen-year-old boy, shoulder-length black hair, piercing azure eyes, torn dark blue robes, carrying an ancient rusty broadsword.",
+    "season": 1,
+    "part": 2,
+    "last_summary": "Baek Hyeon ascends from the abyss with renewed dragon power, determined to exact vengeance upon his treacherous martial brothers. His triumphant return initiates a terrifying escalation of martial might that stuns the arrogant ruling sects.",
+    "used_titles": []
+  },
+  "afternoon": {
+    "series_title": "",
+    "hero_appearance": "",
+    "season": 1,
+    "part": 1,
+    "last_summary": "A new journey begins.",
+    "used_titles": []
+  },
+  "evening": {
+    "series_title": "",
+    "hero_appearance": "",
+    "season": 1,
+    "part": 1,
+    "last_summary": "A new journey begins.",
+    "used_titles": []
+  }
+}
