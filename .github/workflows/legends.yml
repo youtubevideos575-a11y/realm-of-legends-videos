@@ -1,0 +1,40 @@
+name: Realm of Legends Auto Videos
+
+on:
+  schedule:
+    - cron: '30 1 * * *'
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: 'Run all 3 slots or one (ALL / morning / afternoon / evening)'
+        required: true
+        default: 'ALL'
+
+permissions:
+  contents: write
+
+jobs:
+  generate-and-schedule:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y fonts-noto-core ffmpeg
+          pip install edge-tts moviepy==1.0.3 pillow numpy requests google-api-python-client google-auth-oauthlib
+      - name: Generate and Schedule Videos
+        env:
+          TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          RUN_MODE: ${{ github.event.inputs.slot || 'ALL' }}
+        run: python auto_bot.py
+      - name: Save story progress
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add progress.json
+          git commit -m "Update Realm of Legends episode progress" || exit 0
+          git push
