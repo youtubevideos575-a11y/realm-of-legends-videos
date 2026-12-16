@@ -26,6 +26,7 @@ from moviepy.editor import (
 )
 from moviepy.audio.AudioClip import AudioArrayClip
 from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
@@ -146,12 +147,35 @@ def save_progress(state):
 
 
 def parse_token_json(raw_token):
-    cleaned = raw_token.strip()
+    cleaned = raw_token.strip().replace("youtubein.upload", "youtube.upload")
     try:
-        return json.loads(cleaned, strict=False)
+        info = json.loads(cleaned, strict=False)
     except Exception:
         sanitized = re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
-        return json.loads(sanitized, strict=False)
+        info = json.loads(sanitized, strict=False)
+    if isinstance(info.get("scopes"), list):
+        info["scopes"] = [
+            s.replace("youtubein.upload", "youtube.upload") for s in info["scopes"]
+        ]
+    return info
+
+
+def verify_youtube_token():
+    token_str = os.environ.get("TOKEN_JSON_2", "").strip()
+    if not token_str:
+        raise RuntimeError("TOKEN_JSON_2 secret is missing in GitHub Secrets!")
+    token_info = parse_token_json(token_str)
+    creds = Credentials.from_authorized_user_info(token_info)
+    if creds.expired and creds.refresh_token:
+        creds.refresh(Request())
+    youtube = build("youtube", "v3", credentials=creds)
+    ch_res = youtube.channels().list(part="snippet", mine=True).execute()
+    items = ch_res.get("items", [])
+    if not items:
+        raise RuntimeError("Token valid, but no YouTube channel found on this account!")
+    ch_title = items[0]["snippet"]["title"]
+    print(f"PRE-FLIGHT CHECK PASSED! Connected to YouTube Channel: '{ch_title}'")
+    return youtube
 
 
 def extract_json_object(text):
@@ -398,14 +422,7 @@ def get_next_publish_iso(hour_ist, minute_ist):
     return target.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def upload_scheduled_video(video_path, srt_path, title, description, tags, publish_at_iso):
-    token_str = os.environ.get("TOKEN_JSON_2", "").strip()
-    if not token_str:
-        print("TOKEN_JSON_2 secret missing, skipping upload.")
-        return None
-    token_info = parse_token_json(token_str)
-    creds = Credentials.from_authorized_user_info(token_info)
-    youtube = build("youtube", "v3", credentials=creds)
+def upload_scheduled_video(youtube, video_path, srt_path, title, description, tags, publish_at_iso):
     body = {
         "snippet": {
             "title": title[:95],
@@ -448,7 +465,7 @@ def upload_scheduled_video(video_path, srt_path, title, description, tags, publi
     return vid_id
 
 
-def run_slot(slot_key, state):
+def run_slot(youtube, slot_key, state):
     slot_cfg = SLOTS[slot_key]
     slot_state = state[slot_key]
     print(f"\n=== Running {slot_cfg['label']} ===")
@@ -576,7 +593,7 @@ def run_slot(slot_key, state):
     ]
 
     publish_iso = get_next_publish_iso(slot_cfg["publish_hour_ist"], slot_cfg["publish_min_ist"])
-    upload_scheduled_video(out_mp4, out_srt, yt_title, yt_desc, yt_tags, publish_iso)
+    upload_scheduled_video(youtube, out_mp4, out_srt, yt_title, yt_desc, yt_tags, publish_iso)
 
     slot_state["series_title"] = series_title
     slot_state["last_summary"] = story.get("recap_summary", slot_state["last_summary"])
@@ -592,15 +609,16 @@ def run_slot(slot_key, state):
 
 def main():
     ensure_workflow_synced()
+    youtube = verify_youtube_token()
     mode = os.environ.get("RUN_MODE", "ALL").strip().lower()
     state = load_progress()
 
     if mode in SLOTS:
-        run_slot(mode, state)
+        run_slot(youtube, mode, state)
     else:
         for slot_key in ["morning", "afternoon", "evening"]:
             try:
-                run_slot(slot_key, state)
+                run_slot(youtube, slot_key, state)
                 time.sleep(5)
             except Exception as e:
                 print(f"[{slot_key}] Slot error:", e)
