@@ -37,19 +37,21 @@ WORKFLOW_YAML = """name: Realm of Legends Auto Videos
 
 on:
   schedule:
-    - cron: '0 1 * * 1,3,5'
+    - cron: '30 2 * * 1,3,5'
+    - cron: '30 7 * * 1,3,5'
+    - cron: '30 13 * * 1,3,5'
   workflow_dispatch:
     inputs:
       slot:
-        description: 'Run all 3 slots or one (ALL / morning / afternoon / evening)'
+        description: 'Run slot by time or choose one (AUTO / morning / afternoon / evening)'
         required: true
-        default: 'ALL'
+        default: 'AUTO'
 
 permissions:
   contents: write
 
 jobs:
-  generate-and-schedule:
+  generate-and-publish:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -60,11 +62,11 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y fonts-noto-core ffmpeg
           pip install edge-tts moviepy==1.0.3 pillow numpy requests google-api-python-client google-auth-oauthlib
-      - name: Generate and Schedule Videos
+      - name: Generate and Publish Video
         env:
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          RUN_MODE: ${{ github.event.inputs.slot || 'ALL' }}
+          RUN_MODE: ${{ github.event.inputs.slot || 'AUTO' }}
         run: python auto_bot.py
       - name: Save story progress
         run: |
@@ -98,6 +100,16 @@ SLOTS = {
         "publish_min_ist": 0,
     },
 }
+
+
+def detect_slot_by_ist_time():
+    ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    now_ist = datetime.datetime.now(ist)
+    if now_ist.hour < 11:
+        return "morning"
+    elif now_ist.hour < 16:
+        return "afternoon"
+    return "evening"
 
 
 def sanitize_yt_text(text, max_len, fallback=""):
@@ -135,7 +147,7 @@ def ensure_workflow_synced():
         if current.strip() != WORKFLOW_YAML.strip():
             with open(WORKFLOW_FILE, "w", encoding="utf-8") as f:
                 f.write(WORKFLOW_YAML)
-            print("Workflow schedule synced automatically (Mon/Wed/Fri).")
+            print("Workflow schedule synced automatically (3 times a day on Mon/Wed/Fri).")
     except Exception as e:
         print("Workflow sync note:", e)
 
@@ -224,11 +236,13 @@ def call_gemini_json(prompt, api_key, slot_key):
             res_json = r.json()
             if "candidates" not in res_json:
                 print(f"[{slot_key}] {model} error:", res_json)
+                time.sleep(5)
                 continue
             raw_text = res_json["candidates"][0]["content"]["parts"][0]["text"].strip()
             return extract_json_object(raw_text)
         except Exception as e:
             print(f"[{slot_key}] {model} parse/network error:", e)
+            time.sleep(5)
     return None
 
 
@@ -330,7 +344,7 @@ def generate_long_episode_script(slot_key, slot_cfg, slot_state):
         else:
             print(f"[{slot_key}] Chapter {ch}/3 fallback used")
             all_scenes.extend(get_fallback_scenes()[:22])
-        time.sleep(2)
+        time.sleep(10)
 
     return {
         "series_title": final_series,
@@ -438,16 +452,7 @@ def make_channel_watermark():
     return np.array(img)
 
 
-def get_next_publish_iso(hour_ist, minute_ist):
-    ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-    now_ist = datetime.datetime.now(ist)
-    target = now_ist.replace(hour=hour_ist, minute=minute_ist, second=0, microsecond=0)
-    if target <= now_ist + datetime.timedelta(minutes=15):
-        target += datetime.timedelta(days=1)
-    return target.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def upload_scheduled_video(youtube, video_path, srt_path, title, description, tags, publish_at_iso):
+def upload_public_video(youtube, video_path, srt_path, title, description, tags):
     safe_title = sanitize_yt_text(title, 95, fallback="Realm of Legends - Full Fantasy Anime Saga")
     safe_desc = sanitize_yt_text(
         description,
@@ -466,8 +471,7 @@ def upload_scheduled_video(youtube, video_path, srt_path, title, description, ta
             "defaultAudioLanguage": "en",
         },
         "status": {
-            "privacyStatus": "private",
-            "publishAt": publish_at_iso,
+            "privacyStatus": "public",
             "selfDeclaredMadeForKids": False,
         },
     }
@@ -477,7 +481,7 @@ def upload_scheduled_video(youtube, video_path, srt_path, title, description, ta
     while response is None:
         _, response = request.next_chunk()
     vid_id = response.get("id")
-    print(f"Uploaded & Scheduled for {publish_at_iso}! Video ID:", vid_id)
+    print("Uploaded & Published Public Video! Video ID:", vid_id)
 
     if vid_id and os.path.exists(srt_path):
         try:
@@ -625,8 +629,7 @@ def run_slot(youtube, slot_key, state):
         series_title,
     ]
 
-    publish_iso = get_next_publish_iso(slot_cfg["publish_hour_ist"], slot_cfg["publish_min_ist"])
-    upload_scheduled_video(youtube, out_mp4, out_srt, yt_title, yt_desc, yt_tags, publish_iso)
+    upload_public_video(youtube, out_mp4, out_srt, yt_title, yt_desc, yt_tags)
 
     slot_state["series_title"] = series_title
     slot_state["last_summary"] = story.get("recap_summary", slot_state["last_summary"])
@@ -643,19 +646,16 @@ def run_slot(youtube, slot_key, state):
 def main():
     ensure_workflow_synced()
     youtube = verify_youtube_token()
-    mode = os.environ.get("RUN_MODE", "ALL").strip().lower()
+    mode = os.environ.get("RUN_MODE", "AUTO").strip().lower()
     state = load_progress()
 
     if mode in SLOTS:
-        run_slot(youtube, mode, state)
+        slot_to_run = mode
     else:
-        for slot_key in ["morning", "afternoon", "evening"]:
-            try:
-                run_slot(youtube, slot_key, state)
-                time.sleep(5)
-            except Exception as e:
-                print(f"[{slot_key}] Slot error:", e)
+        slot_to_run = detect_slot_by_ist_time()
 
+    print(f"Selected slot to run now: {slot_to_run}")
+    run_slot(youtube, slot_to_run, state)
     save_progress(state)
 
 
