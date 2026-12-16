@@ -31,52 +31,6 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
 PROGRESS_FILE = "progress.json"
-WORKFLOW_FILE = ".github/workflows/legends.yml"
-
-WORKFLOW_YAML = """name: Realm of Legends Auto Videos
-
-on:
-  schedule:
-    - cron: '30 2 * * 1,3,5'
-    - cron: '30 7 * * 1,3,5'
-    - cron: '30 13 * * 1,3,5'
-  workflow_dispatch:
-    inputs:
-      slot:
-        description: 'Run slot by time or choose one (AUTO / morning / afternoon / evening)'
-        required: true
-        default: 'AUTO'
-
-permissions:
-  contents: write
-
-jobs:
-  generate-and-publish:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Install dependencies
-        run: |
-          sudo apt-get update && sudo apt-get install -y fonts-noto-core ffmpeg
-          pip install --upgrade edge-tts
-          pip install moviepy==1.0.3 pillow numpy requests google-api-python-client google-auth-oauthlib
-      - name: Generate and Publish Video
-        env:
-          TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          RUN_MODE: ${{ github.event.inputs.slot || 'AUTO' }}
-        run: python auto_bot.py
-      - name: Save story progress
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add progress.json .github/workflows/legends.yml
-          git commit -m "Update Realm of Legends schedule and progress" || exit 0
-          git push
-"""
 
 SLOTS = {
     "morning": {
@@ -139,21 +93,6 @@ def sanitize_yt_tags(tags):
         clean_tags.append(ct)
         total_len += len(ct) + 1
     return clean_tags or ["Realm of Legends", "Anime Story", "Fantasy Web Novel"]
-
-
-def ensure_workflow_synced():
-    try:
-        os.makedirs(os.path.dirname(WORKFLOW_FILE), exist_ok=True)
-        current = ""
-        if os.path.exists(WORKFLOW_FILE):
-            with open(WORKFLOW_FILE, "r", encoding="utf-8") as f:
-                current = f.read()
-        if current.strip() != WORKFLOW_YAML.strip():
-            with open(WORKFLOW_FILE, "w", encoding="utf-8") as f:
-                f.write(WORKFLOW_YAML)
-            print("Workflow schedule synced automatically.")
-    except Exception as e:
-        print("Workflow sync note:", e)
 
 
 def load_progress():
@@ -739,7 +678,6 @@ def run_slot(youtube, slot_key, state):
 
 
 def main():
-    ensure_workflow_synced()
     youtube = verify_youtube_token()
     mode = os.environ.get("RUN_MODE", "AUTO").strip().lower()
     state = load_progress()
