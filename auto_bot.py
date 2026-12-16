@@ -1,3 +1,4 @@
+
 import os
 import re
 import io
@@ -29,30 +30,88 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
 PROGRESS_FILE = "progress.json"
+WORKFLOW_FILE = ".github/workflows/legends.yml"
+
+WORKFLOW_YAML = """name: Realm of Legends Auto Videos
+
+on:
+  schedule:
+    - cron: '0 1 * * 1,3,5'
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: 'Run all 3 slots or one (ALL / morning / afternoon / evening)'
+        required: true
+        default: 'ALL'
+
+permissions:
+  contents: write
+
+jobs:
+  generate-and-schedule:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y fonts-noto-core ffmpeg
+          pip install edge-tts moviepy==1.0.3 pillow numpy requests google-api-python-client google-auth-oauthlib
+      - name: Generate and Schedule Videos
+        env:
+          TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          RUN_MODE: ${{ github.event.inputs.slot || 'ALL' }}
+        run: python auto_bot.py
+      - name: Save story progress
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add progress.json .github/workflows/legends.yml
+          git commit -m "Update Realm of Legends schedule and progress" || exit 0
+          git push
+"""
 
 SLOTS = {
     "morning": {
-        "label": "Morning Slot (Manhwa / Martial Arts Style)",
-        "style": "Martial Arts Cultivation and Murim Manhwa style epic story",
+        "label": "Morning Slot (Manhwa / Martial Arts Mega Saga)",
+        "style": "Martial Arts Cultivation and Murim Manhwa style epic long-form saga",
         "voice": "en-US-AndrewNeural",
         "publish_hour_ist": 8,
         "publish_min_ist": 0,
     },
     "afternoon": {
-        "label": "Afternoon Slot (100% AI Original Fantasy Series)",
-        "style": "Level-Up System Fantasy and Dungeon Hunter original series",
+        "label": "Afternoon Slot (100% AI Original Fantasy Mega Saga)",
+        "style": "Level-Up System Fantasy and Dungeon Hunter original long-form series",
         "voice": "en-US-AvaNeural",
         "publish_hour_ist": 13,
         "publish_min_ist": 0,
     },
     "evening": {
-        "label": "Evening Slot (Web Novel Reincarnation Style)",
-        "style": "Dark Reincarnation and Ancient Magic Web Novel saga",
+        "label": "Evening Slot (Web Novel Reincarnation Mega Saga)",
+        "style": "Dark Reincarnation and Ancient Magic Web Novel long-form saga",
         "voice": "en-US-AndrewNeural",
         "publish_hour_ist": 19,
         "publish_min_ist": 0,
     },
 }
+
+
+def ensure_workflow_synced():
+    try:
+        os.makedirs(os.path.dirname(WORKFLOW_FILE), exist_ok=True)
+        current = ""
+        if os.path.exists(WORKFLOW_FILE):
+            with open(WORKFLOW_FILE, "r", encoding="utf-8") as f:
+                current = f.read()
+        if current.strip() != WORKFLOW_YAML.strip():
+            with open(WORKFLOW_FILE, "w", encoding="utf-8") as f:
+                f.write(WORKFLOW_YAML)
+            print("Workflow schedule synced automatically (Mon/Wed/Fri).")
+    except Exception as e:
+        print("Workflow sync note:", e)
 
 
 def load_progress():
@@ -94,62 +153,29 @@ def extract_json_object(text):
     return json.loads(cleaned, strict=False)
 
 
-def generate_episode_script(slot_key, slot_cfg, slot_state):
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    season = slot_state["season"]
-    part = slot_state["part"]
-    series_title = slot_state["series_title"]
-    last_summary = slot_state["last_summary"]
-    used = ", ".join(slot_state["used_titles"][-20:]) or "none"
-
-    if part == 1 or not series_title:
-        arc_instruction = (
-            f"Create a brand new original series in the style of: {slot_cfg['style']}. "
-            f"Do NOT reuse these series titles: [{used}]. This is Season {season}, Part 1."
-        )
-    else:
-        arc_instruction = (
-            f"Continue the ongoing series '{series_title}' (Season {season}, Part {part} of 5). "
-            f"Previous episode recap: {last_summary}. "
-            "End with a gripping cliffhanger for the next part (or epic finale if Part 5)."
-        )
-
-    prompt = (
-        "You are an expert English fantasy and anime storytelling scriptwriter for the YouTube channel 'Realm of Legends'. "
-        f"{arc_instruction} "
-        "Write an immersive 8 to 10 minute long-form episode completely in vivid, dramatic English. "
-        "Return ONLY valid JSON with these exact keys:\n"
-        '1. "series_title": Catchy English series title (3-5 words).\n'
-        '2. "episode_title": Engaging English YouTube episode title (6-10 words).\n'
-        '3. "description": Detailed 3-paragraph YouTube description written completely in English summarizing the episode plot, world-building, and characters without major spoilers.\n'
-        '4. "recap_summary": 2-sentence English summary of what happened in this part for next episode memory.\n'
-        '5. "scenes": A list of 22 scene objects, each having:\n'
-        '   - "narration": Dramatic English storytelling paragraph (55-65 English words per scene, natural pacing with commas, no emojis, no markdown).\n'
-        '   - "image_prompt": Detailed anime/manhwa cinematic illustration prompt in English (no text/words in image, 16:9 widescreen composition).'
-    )
-
+def call_gemini_json(prompt, api_key, slot_key):
     models = ["gemini-2.5-flash", "gemini-2.0-flash"]
     base = "https://generativelanguage.googleapis.com/v1beta/models"
-    if api_key:
-        for model in models:
-            url = f"{base}/{model}:generateContent?key={api_key}"
-            payload = {"contents": [{"parts": [{"text": prompt}]}]}
-            try:
-                r = requests.post(url, json=payload, timeout=90)
-                res_json = r.json()
-                if "candidates" not in res_json:
-                    print(f"[{slot_key}] {model} error:", res_json)
-                    continue
-                raw_text = res_json["candidates"][0]["content"]["parts"][0]["text"].strip()
-                parsed = extract_json_object(raw_text)
-                scenes = parsed.get("scenes", [])
-                if isinstance(scenes, list) and len(scenes) >= 12:
-                    print(f"[{slot_key}] English story generated using {model} ({len(scenes)} scenes)")
-                    return parsed
-            except Exception as e:
-                print(f"[{slot_key}] {model} parse/network error:", e)
+    if not api_key:
+        return None
+    for model in models:
+        url = f"{base}/{model}:generateContent?key={api_key}"
+        payload = {"contents": [{"parts": [{"text": prompt}]}]}
+        try:
+            r = requests.post(url, json=payload, timeout=90)
+            res_json = r.json()
+            if "candidates" not in res_json:
+                print(f"[{slot_key}] {model} error:", res_json)
+                continue
+            raw_text = res_json["candidates"][0]["content"]["parts"][0]["text"].strip()
+            return extract_json_object(raw_text)
+        except Exception as e:
+            print(f"[{slot_key}] {model} parse/network error:", e)
+    return None
 
-    fallback_scenes = [
+
+def get_fallback_scenes():
+    base = [
         {
             "narration": "In the dead of night, when every warrior of the shattered kingdom had surrendered to despair, a blinding blue aura erupted atop the misty mountain peak and shook the entire valley below.",
             "image_prompt": "anime warrior standing on misty mountain peak at night with glowing blue aura, cinematic 16:9",
@@ -174,61 +200,118 @@ def generate_episode_script(slot_key, slot_cfg, slot_state):
             "narration": "Yet this triumph was merely the opening move, for high above the clouds on an obsidian throne, the true Sovereign of Shadows smiled and awakened his deadliest general.",
             "image_prompt": "mysterious dark emperor on obsidian throne in shadowy palace, anime fantasy art",
         },
-    ] * 3
+    ]
+    return base * 11
+
+
+def generate_long_episode_script(slot_key, slot_cfg, slot_state):
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    season = slot_state["season"]
+    part = slot_state["part"]
+    series_title = slot_state["series_title"]
+    last_summary = slot_state["last_summary"]
+    used = ", ".join(slot_state["used_titles"][-20:]) or "none"
+
+    if part == 1 or not series_title:
+        arc_instruction = (
+            f"Create a brand new original series in the style of: {slot_cfg['style']}. "
+            f"Do NOT reuse these series titles: [{used}]. This is Season {season}, Part 1."
+        )
+    else:
+        arc_instruction = (
+            f"Continue the ongoing series '{series_title}' (Season {season}, Part {part} of 5). "
+            f"Previous episode recap: {last_summary}."
+        )
+
+    all_scenes = []
+    final_series = series_title or "Shadow Blade Chronicles"
+    final_ep = f"Rise of the Forgotten Sovereign - Part {part}"
+    final_desc = ""
+    final_recap = last_summary
+    chapter_recap = last_summary
+
+    for ch in range(1, 4):
+        if ch == 1:
+            ch_goal = (
+                f"{arc_instruction} Write Chapter 1 of 3 (Opening & Rising Conflict) of this 25-30 minute mega-episode."
+            )
+        elif ch == 2:
+            ch_goal = (
+                f"Continue '{final_series}' (Season {season}, Part {part}), writing Chapter 2 of 3 (Deep Lore, Betrayal & Escalation). "
+                f"Events so far in Chapter 1: {chapter_recap}."
+            )
+        else:
+            ch_goal = (
+                f"Conclude '{final_series}' (Season {season}, Part {part}), writing Chapter 3 of 3 (Climax Battle & Cliffhanger). "
+                f"Events so far in Chapter 2: {chapter_recap}."
+            )
+
+        prompt = (
+            "You are an expert English fantasy and anime storytelling scriptwriter for 'Realm of Legends'. "
+            f"{ch_goal} "
+            "Return ONLY valid JSON with these exact keys:\n"
+            '1. "series_title": Catchy English series title (3-5 words).\n'
+            '2. "episode_title": Engaging English YouTube episode title (6-10 words).\n'
+            '3. "description": Detailed 3-paragraph YouTube description written completely in English.\n'
+            '4. "chapter_summary": 2-sentence English summary of what happened in this chapter.\n'
+            '5. "scenes": A list of 22 scene objects, each having:\n'
+            '   - "narration": Dramatic English storytelling paragraph (58-68 English words per scene, natural pacing with commas, no emojis, no markdown).\n'
+            '   - "image_prompt": Detailed anime/manhwa cinematic illustration prompt in English (no text/words in image, 16:9 widescreen).'
+        )
+
+        parsed = call_gemini_json(prompt, api_key, f"{slot_key}-ch{ch}")
+        if parsed and isinstance(parsed.get("scenes"), list) and len(parsed["scenes"]) >= 12:
+            print(f"[{slot_key}] Chapter {ch}/3 generated ({len(parsed['scenes'])} scenes)")
+            all_scenes.extend(parsed["scenes"])
+            if ch == 1:
+                final_series = parsed.get("series_title") or final_series
+                final_ep = parsed.get("episode_title") or final_ep
+                final_desc = parsed.get("description") or final_desc
+            chapter_recap = parsed.get("chapter_summary") or chapter_recap
+            final_recap = chapter_recap
+        else:
+            print(f"[{slot_key}] Chapter {ch}/3 fallback used")
+            all_scenes.extend(get_fallback_scenes()[:22])
+        time.sleep(2)
 
     return {
-        "series_title": series_title or "Shadow Blade Chronicles",
-        "episode_title": f"Rise of the Forgotten Sovereign - Part {part}",
-        "description": (
-            f"Welcome to {series_title or 'Shadow Blade Chronicles'}, Season {season} Episode {part} on Realm of Legends. "
-            "In a world governed by ancient martial sects and hidden bloodlines, a banished warrior awakens a forbidden power.\n\n"
-            "As dark legions gather at the borders of the empire, forgotten oaths are tested and new legends are forged in battle. "
-            "Turn on YouTube CC / Auto-Translate in player settings for subtitles in Hindi or any preferred language.\n\n"
-            "Subscribe to Realm of Legends for daily fantasy, anime, manhwa, and web novel storytelling."
-        ),
-        "recap_summary": "The hero awakens hidden spiritual power and defeats the vanguard ambush.",
-        "scenes": fallback_scenes,
+        "series_title": final_series,
+        "episode_title": final_ep,
+        "description": final_desc,
+        "recap_summary": final_recap,
+        "scenes": all_scenes,
     }
 
 
 def download_anime_image(prompt_text, out_path, seed):
-    encoded = urllib.parse.quote(f"{prompt_text}, masterpiece anime key visual, vibrant lighting, 4k")
+    encoded = urllib.parse.quote(f"{prompt_text}, masterpiece anime key visual, vibrant lighting")
     url = f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&seed={seed}&nologo=true"
     try:
-        r = requests.get(url, timeout=45)
-        if r.status_code == 200 and len(r.content) > 15000:
+        r = requests.get(url, timeout=30)
+        if r.status_code == 200 and len(r.content) > 12000:
             img = Image.open(io.BytesIO(r.content)).convert("RGB")
-            img = img.resize((1920, 1080), Image.Resampling.LANCZOS)
-            img.save(out_path, quality=90)
+            img = img.resize((1280, 720), Image.Resampling.BILINEAR)
+            img.save(out_path, quality=86)
             return True
     except Exception as e:
         print("Image fetch warning:", e)
 
-    img = Image.new("RGB", (1920, 1080), (14, 18, 32))
+    img = Image.new("RGB", (1280, 720), (14, 18, 32))
     draw = ImageDraw.Draw(img)
-    for i in range(0, 1080, 12):
-        shade = int(14 + (i / 1080) * 28)
-        draw.line([(0, i), (1920, i)], fill=(shade, shade + 6, shade + 24), width=12)
+    for i in range(0, 720, 12):
+        shade = int(14 + (i / 720) * 28)
+        draw.line([(0, i), (1280, i)], fill=(shade, shade + 6, shade + 24), width=12)
     img.save(out_path)
     return False
 
 
-def make_ken_burns_clip(img_path, duration, zoom_in=True):
-    base_clip = ImageClip(img_path).set_duration(duration)
-
-    def effect(get_frame, t):
-        progress = t / max(duration, 0.1)
-        scale = (1.0 + 0.08 * progress) if zoom_in else (1.08 - 0.08 * progress)
-        frame = get_frame(t)
-        h, w, _ = frame.shape
-        new_w, new_h = int(w / scale), int(h / scale)
-        x1 = (w - new_w) // 2
-        y1 = (h - new_h) // 2
-        cropped = frame[y1 : y1 + new_h, x1 : x1 + new_w]
-        pil_img = Image.fromarray(cropped).resize((1920, 1080), Image.Resampling.BILINEAR)
-        return np.array(pil_img)
-
-    return base_clip.fl(effect)
+def make_fast_scene_clip(img_path, duration, shift_left=True):
+    img = Image.open(img_path).convert("RGB").resize((1344, 756), Image.Resampling.BILINEAR)
+    arr = np.array(img)
+    base = ImageClip(arr).set_duration(duration)
+    if shift_left:
+        return base.set_position(lambda t: (int(-64 * (t / max(duration, 0.1))), -18))
+    return base.set_position(lambda t: (int(-64 + 64 * (t / max(duration, 0.1))), -18))
 
 
 async def generate_scene_audio(text, voice_name, out_path):
@@ -263,37 +346,37 @@ def format_srt_time(seconds):
 
 
 def make_english_subtitle(phrase, font):
-    img = Image.new("RGBA", (1920, 210), (0, 0, 0, 0))
+    img = Image.new("RGBA", (1280, 140), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([220, 30, 1700, 180], radius=24, fill=(8, 10, 18, 185))
+    draw.rounded_rectangle([140, 18, 1140, 122], radius=18, fill=(8, 10, 18, 185))
     draw.text(
-        (960, 105),
+        (640, 70),
         phrase,
         font=font,
         fill="#FFFFFF",
         anchor="mm",
-        stroke_width=3,
+        stroke_width=2,
         stroke_fill="#000000",
     )
     return np.array(img)
 
 
 def make_channel_watermark():
-    img = Image.new("RGBA", (420, 70), (0, 0, 0, 0))
+    img = Image.new("RGBA", (300, 50), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     font_path = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
     try:
-        fnt = ImageFont.truetype(font_path, 26)
+        fnt = ImageFont.truetype(font_path, 19)
     except Exception:
         fnt = ImageFont.load_default()
     draw.rounded_rectangle(
-        [10, 10, 410, 60],
-        radius=20,
+        [6, 6, 294, 44],
+        radius=14,
         fill=(12, 14, 24, 175),
         outline=(255, 200, 60, 190),
         width=2,
     )
-    draw.text((210, 35), "REALM OF LEGENDS", fill="#FFD700", font=fnt, anchor="mm")
+    draw.text((150, 25), "REALM OF LEGENDS", fill="#FFD700", font=fnt, anchor="mm")
     return np.array(img)
 
 
@@ -329,7 +412,7 @@ def upload_scheduled_video(video_path, srt_path, title, description, tags, publi
             "selfDeclaredMadeForKids": False,
         },
     }
-    media = MediaFileUpload(video_path, chunksize=-1, resumable=True)
+    media = MediaFileUpload(video_path, chunksize=5 * 1024 * 1024, resumable=True)
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
     response = None
     while response is None:
@@ -349,7 +432,7 @@ def upload_scheduled_video(video_path, srt_path, title, description, tags, publi
             }
             cap_media = MediaFileUpload(srt_path, mimetype="application/octet-stream", resumable=False)
             youtube.captions().insert(part="snippet", body=cap_body, media_body=cap_media).execute()
-            print("English CC track attached (supports YouTube Auto-Translate to Hindi)!")
+            print("English CC track attached!")
         except Exception as e:
             print("Caption upload note:", e)
 
@@ -361,7 +444,7 @@ def run_slot(slot_key, state):
     slot_state = state[slot_key]
     print(f"\n=== Running {slot_cfg['label']} ===")
 
-    story = generate_episode_script(slot_key, slot_cfg, slot_state)
+    story = generate_long_episode_script(slot_key, slot_cfg, slot_state)
     series_title = story.get("series_title") or slot_state["series_title"] or "Realm Legends"
     ep_title = story.get("episode_title") or f"{series_title} - Part {slot_state['part']}"
     eng_desc = story.get("description", "")
@@ -369,7 +452,7 @@ def run_slot(slot_key, state):
 
     font_path = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
     try:
-        sub_font = ImageFont.truetype(font_path, 42)
+        sub_font = ImageFont.truetype(font_path, 28)
     except Exception:
         sub_font = ImageFont.load_default()
 
@@ -399,7 +482,7 @@ def run_slot(slot_key, state):
         ).set_duration(0.35)
         audio_segments.append(silence)
 
-        vc = make_ken_burns_clip(img_file, dur, zoom_in=(idx % 2 == 0))
+        vc = make_fast_scene_clip(img_file, dur, shift_left=(idx % 2 == 0))
         video_segments.append(vc)
 
         words = narration.split()
@@ -414,7 +497,7 @@ def run_slot(slot_key, state):
                     ImageClip(sub_arr)
                     .set_start(t_start)
                     .set_duration(c_dur)
-                    .set_position(("center", 825))
+                    .set_position(("center", 550))
                 )
                 sub_overlays.append(sc_clip)
                 srt_entries.append(
@@ -432,12 +515,12 @@ def run_slot(slot_key, state):
     main_visual = concatenate_videoclips(video_segments, method="compose").set_duration(total_dur)
     watermark = (
         ImageClip(make_channel_watermark())
-        .set_position((1460, 35))
+        .set_position((955, 22))
         .set_duration(total_dur)
     )
 
     final_video = (
-        CompositeVideoClip([main_visual, watermark] + sub_overlays, size=(1920, 1080))
+        CompositeVideoClip([main_visual, watermark] + sub_overlays, size=(1280, 720))
         .set_audio(final_audio)
         .set_duration(total_dur)
     )
@@ -449,19 +532,20 @@ def run_slot(slot_key, state):
 
     final_video.write_videofile(
         out_mp4,
-        fps=24,
+        fps=15,
         codec="libx264",
         audio_codec="aac",
+        preset="ultrafast",
         threads=4,
     )
 
     season = slot_state["season"]
     part = slot_state["part"]
-    yt_title = f"{ep_title} | {series_title} S{season} Ep{part} | Fantasy Anime Story"
+    yt_title = f"{ep_title} | {series_title} S{season} Ep{part} | Full Fantasy Anime Saga"
     if not eng_desc:
         eng_desc = (
             f"Watch {series_title} (Season {season}, Episode {part}) on Realm of Legends. "
-            "An epic martial arts, dungeon system, and fantasy web novel audio-visual series."
+            "An epic full-length martial arts, dungeon system, and fantasy web novel audio-visual saga."
         )
 
     yt_desc = (
@@ -498,6 +582,7 @@ def run_slot(slot_key, state):
 
 
 def main():
+    ensure_workflow_synced()
     mode = os.environ.get("RUN_MODE", "ALL").strip().lower()
     state = load_progress()
 
