@@ -1,371 +1,662 @@
 
 import os
 import re
+import io
 import json
-import math
 import time
 import random
 import asyncio
-from pathlib import Path
-
-import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+import datetime
+import requests
+import urllib.parse
 import edge_tts
-from moviepy.editor import VideoClip, AudioFileClip
-import google.generativeai as genai
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+if not hasattr(Image, "ANTIALIAS"):
+    Image.ANTIALIAS = Image.Resampling.LANCZOS
+
+from moviepy.editor import (
+    ImageClip,
+    AudioFileClip,
+    CompositeVideoClip,
+    CompositeAudioClip,
+    concatenate_videoclips,
+    concatenate_audioclips,
+)
+from moviepy.audio.AudioClip import AudioArrayClip
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from googleapiclient.errors import HttpError
 
-# ==========================================
-# 1. CONFIGURATION & ENVIRONMENT VARIABLES
-# ==========================================
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-TOKEN_JSON_STR = os.environ.get("TOKEN_JSON_2", "").strip()
-PROGRESS_FILE = Path("progress.json")
-OUTPUT_VIDEO = "evening_episode.mp4"
-TEMP_AUDIO = "narration.mp3"
+PROGRESS_FILE = "progress.json"
+WORKFLOW_FILE = ".github/workflows/legends.yml"
 
-CHANNEL_TITLE = "Realm of Legends"
-VOICE_NAME = "hi-IN-MadhurNeural"
+WORKFLOW_YAML = """name: Realm of Legends Auto Videos
+
+on:
+  schedule:
+    - cron: '0 1 * * 1,3,5'
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: 'Run all 3 slots or one (ALL / morning / afternoon / evening)'
+        required: true
+        default: 'ALL'
+
+permissions:
+  contents: write
+
+jobs:
+  generate-and-schedule:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y fonts-noto-core ffmpeg
+          pip install edge-tts moviepy==1.0.3 pillow numpy requests google-api-python-client google-auth-oauthlib
+      - name: Generate and Schedule Videos
+        env:
+          TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          RUN_MODE: ${{ github.event.inputs.slot || 'ALL' }}
+        run: python auto_bot.py
+      - name: Save story progress
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add progress.json .github/workflows/legends.yml
+          git commit -m "Update Realm of Legends schedule and progress" || exit 0
+          git push
+"""
+
+SLOTS = {
+    "morning": {
+        "label": "Morning Slot (Manhwa / Martial Arts Mega Saga)",
+        "style": "Martial Arts Cultivation and Murim Manhwa style epic long-form saga",
+        "voice": "en-US-AndrewNeural",
+        "publish_hour_ist": 8,
+        "publish_min_ist": 0,
+    },
+    "afternoon": {
+        "label": "Afternoon Slot (100% AI Original Fantasy Mega Saga)",
+        "style": "Level-Up System Fantasy and Dungeon Hunter original long-form series",
+        "voice": "en-US-AvaNeural",
+        "publish_hour_ist": 13,
+        "publish_min_ist": 0,
+    },
+    "evening": {
+        "label": "Evening Slot (Web Novel Reincarnation Mega Saga)",
+        "style": "Dark Reincarnation and Ancient Magic Web Novel long-form saga",
+        "voice": "en-US-AndrewNeural",
+        "publish_hour_ist": 19,
+        "publish_min_ist": 0,
+    },
+}
 
 
-def sanitize_youtube_text(text: str, max_len: int, fallback: str = "") -> str:
-    """Removes invalid YouTube characters (<, >, control chars) and enforces length."""
+def sanitize_yt_text(text, max_len, fallback=""):
     if not text:
         return fallback
-    cleaned = text.replace("<", "").replace(">", "")
-    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    cleaned = str(text).replace("->", "→").replace("<-", "←")
+    cleaned = cleaned.replace("<", "").replace(">", "")
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned).strip()
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 3].rsplit(" ", 1)[0] + "..."
     return cleaned if cleaned else fallback
 
 
-def sanitize_tags(tags_list) -> list:
-    """Cleans tags so total character count stays safely under YouTube's 500-char limit."""
-    clean_list = []
-    total_chars = 0
-    for tag in tags_list or []:
-        t = sanitize_youtube_text(str(tag), 40).replace(",", "").strip()
-        if not t or t.lower() in [x.lower() for x in clean_list]:
+def sanitize_yt_tags(tags):
+    clean_tags = []
+    total_len = 0
+    for t in tags or []:
+        ct = sanitize_yt_text(t, 45).replace(",", "").strip()
+        if not ct or ct.lower() in [x.lower() for x in clean_tags]:
             continue
-        if total_chars + len(t) + 1 > 420:
+        if total_len + len(ct) + 1 > 450:
             break
-        clean_list.append(t)
-        total_chars += len(t) + 1
-    return clean_list or ["Realm of Legends", "Hindi Story", "Fantasy", "Anime Story"]
+        clean_tags.append(ct)
+        total_len += len(ct) + 1
+    return clean_tags or ["Realm of Legends", "Anime Story", "Fantasy Web Novel"]
 
 
-# ==========================================
-# 2. PROGRESS TRACKING (NON-REPEATING STORY)
-# ==========================================
-def load_progress() -> dict:
-    if PROGRESS_FILE.exists():
+def ensure_workflow_synced():
+    try:
+        os.makedirs(os.path.dirname(WORKFLOW_FILE), exist_ok=True)
+        current = ""
+        if os.path.exists(WORKFLOW_FILE):
+            with open(WORKFLOW_FILE, "r", encoding="utf-8") as f:
+                current = f.read()
+        if current.strip() != WORKFLOW_YAML.strip():
+            with open(WORKFLOW_FILE, "w", encoding="utf-8") as f:
+                f.write(WORKFLOW_YAML)
+            print("Workflow schedule synced automatically (Mon/Wed/Fri).")
+    except Exception as e:
+        print("Workflow sync note:", e)
+
+
+def load_progress():
+    default_state = {
+        slot: {
+            "series_title": "",
+            "season": 1,
+            "part": 1,
+            "last_summary": "A new journey begins.",
+            "used_titles": [],
+        }
+        for slot in SLOTS
+    }
+    if os.path.exists(PROGRESS_FILE):
         try:
             with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data
+                saved = json.load(f)
+                for slot in SLOTS:
+                    if slot in saved:
+                        default_state[slot].update(saved[slot])
         except Exception as e:
-            print(f"Warning reading progress.json: {e}")
+            print("Progress load warning:", e)
+    return default_state
+
+
+def save_progress(state):
+    try:
+        with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print("Progress save warning:", e)
+
+
+def parse_token_json(raw_token):
+    cleaned = raw_token.strip().replace("youtubein.upload", "youtube.upload")
+    try:
+        info = json.loads(cleaned, strict=False)
+    except Exception:
+        sanitized = re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
+        info = json.loads(sanitized, strict=False)
+    if isinstance(info.get("scopes"), list):
+        info["scopes"] = [
+            s.replace("youtubein.upload", "youtube.upload") for s in info["scopes"]
+        ]
+    return info
+
+
+def verify_youtube_token():
+    token_str = os.environ.get("TOKEN_JSON_2", "").strip()
+    if not token_str:
+        raise RuntimeError("TOKEN_JSON_2 secret is missing in GitHub Secrets!")
+    token_info = parse_token_json(token_str)
+    creds = Credentials.from_authorized_user_info(token_info)
+    if creds.expired and creds.refresh_token:
+        creds.refresh(Request())
+    youtube = build("youtube", "v3", credentials=creds)
+    ch_res = youtube.channels().list(part="snippet", mine=True).execute()
+    items = ch_res.get("items", [])
+    if not items:
+        raise RuntimeError("Token valid, but no YouTube channel found on this account!")
+    ch_title = items[0]["snippet"]["title"]
+    print(f"PRE-FLIGHT CHECK PASSED! Connected to YouTube Channel: '{ch_title}'")
+    return youtube
+
+
+def extract_json_object(text):
+    cleaned = text.replace("```json", "").replace("```", "").strip()
+    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if match:
+        cleaned = match.group(0)
+    return json.loads(cleaned, strict=False)
+
+
+def call_gemini_json(prompt, api_key, slot_key):
+    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    base = "https://generativelanguage.googleapis.com/v1beta/models"
+    if not api_key:
+        return None
+    for model in models:
+        url = f"{base}/{model}:generateContent?key={api_key}"
+        payload = {"contents": [{"parts": [{"text": prompt}]}]}
+        try:
+            r = requests.post(url, json=payload, timeout=90)
+            res_json = r.json()
+            if "candidates" not in res_json:
+                print(f"[{slot_key}] {model} error:", res_json)
+                continue
+            raw_text = res_json["candidates"][0]["content"]["parts"][0]["text"].strip()
+            return extract_json_object(raw_text)
+        except Exception as e:
+            print(f"[{slot_key}] {model} parse/network error:", e)
+    return None
+
+
+def get_fallback_scenes():
+    base = [
+        {
+            "narration": "In the dead of night, when every warrior of the shattered kingdom had surrendered to despair, a blinding blue aura erupted atop the misty mountain peak and shook the entire valley below.",
+            "image_prompt": "anime warrior standing on misty mountain peak at night with glowing blue aura, cinematic 16:9",
+        },
+        {
+            "narration": "Cast out from the royal palace for years as a powerless outcast, the young swordsman now stood with blazing golden eyes and an ancient bloodline roaring inside his veins.",
+            "image_prompt": "young martial artist with glowing golden eyes in ancient temple ruins, dramatic lighting, anime art",
+        },
+        {
+            "narration": "Ten thousand shadow soldiers marched across the gorge in dark armor, yet the lone warrior did not take a single step backward as he gripped the hilt of his ancestral blade.",
+            "image_prompt": "massive dark army in valley facing lone silhouetted swordsman, epic fantasy anime scene",
+        },
+        {
+            "narration": "The instant he drew the luminous sword from its scabbard, crimson lightning split the storm clouds overhead and howling winds tore across the stone battlefield.",
+            "image_prompt": "anime hero unsheathing luminous energy sword with lightning in stormy sky, wide shot",
+        },
+        {
+            "narration": "With a single crescent slash, the vanguard of the enemy legion shattered into dust, sending a shockwave of pure spiritual energy echoing across the empire.",
+            "image_prompt": "shockwave of blue energy blasting across battlefield, dynamic anime action frame",
+        },
+        {
+            "narration": "Yet this triumph was merely the opening move, for high above the clouds on an obsidian throne, the true Sovereign of Shadows smiled and awakened his deadliest general.",
+            "image_prompt": "mysterious dark emperor on obsidian throne in shadowy palace, anime fantasy art",
+        },
+    ]
+    return base * 11
+
+
+def generate_long_episode_script(slot_key, slot_cfg, slot_state):
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    season = slot_state["season"]
+    part = slot_state["part"]
+    series_title = slot_state["series_title"]
+    last_summary = slot_state["last_summary"]
+    used = ", ".join(slot_state["used_titles"][-20:]) or "none"
+
+    if part == 1 or not series_title:
+        arc_instruction = (
+            f"Create a brand new original series in the style of: {slot_cfg['style']}. "
+            f"Do NOT reuse these series titles: [{used}]. This is Season {season}, Part 1."
+        )
+    else:
+        arc_instruction = (
+            f"Continue the ongoing series '{series_title}' (Season {season}, Part {part} of 5). "
+            f"Previous episode recap: {last_summary}."
+        )
+
+    all_scenes = []
+    final_series = series_title or "Shadow Blade Chronicles"
+    final_ep = f"Rise of the Forgotten Sovereign - Part {part}"
+    final_desc = ""
+    final_recap = last_summary
+    chapter_recap = last_summary
+
+    for ch in range(1, 4):
+        if ch == 1:
+            ch_goal = (
+                f"{arc_instruction} Write Chapter 1 of 3 (Opening & Rising Conflict) of this 25-30 minute mega-episode."
+            )
+        elif ch == 2:
+            ch_goal = (
+                f"Continue '{final_series}' (Season {season}, Part {part}), writing Chapter 2 of 3 (Deep Lore, Betrayal & Escalation). "
+                f"Events so far in Chapter 1: {chapter_recap}."
+            )
+        else:
+            ch_goal = (
+                f"Conclude '{final_series}' (Season {season}, Part {part}), writing Chapter 3 of 3 (Climax Battle & Cliffhanger). "
+                f"Events so far in Chapter 2: {chapter_recap}."
+            )
+
+        prompt = (
+            "You are an expert English fantasy and anime storytelling scriptwriter for 'Realm of Legends'. "
+            f"{ch_goal} "
+            "Return ONLY valid JSON with these exact keys:\n"
+            '1. "series_title": Catchy English series title (3-5 words).\n'
+            '2. "episode_title": Engaging English YouTube episode title (6-10 words).\n'
+            '3. "description": Detailed 3-paragraph YouTube description written completely in English (do not use < or > characters).\n'
+            '4. "chapter_summary": 2-sentence English summary of what happened in this chapter.\n'
+            '5. "scenes": A list of 22 scene objects, each having:\n'
+            '   - "narration": Dramatic English storytelling paragraph (58-68 English words per scene, natural pacing with commas, no emojis, no markdown).\n'
+            '   - "image_prompt": Detailed anime/manhwa cinematic illustration prompt in English (no text/words in image, 16:9 widescreen).'
+        )
+
+        parsed = call_gemini_json(prompt, api_key, f"{slot_key}-ch{ch}")
+        if parsed and isinstance(parsed.get("scenes"), list) and len(parsed["scenes"]) >= 12:
+            print(f"[{slot_key}] Chapter {ch}/3 generated ({len(parsed['scenes'])} scenes)")
+            all_scenes.extend(parsed["scenes"])
+            if ch == 1:
+                final_series = parsed.get("series_title") or final_series
+                final_ep = parsed.get("episode_title") or final_ep
+                final_desc = parsed.get("description") or final_desc
+            chapter_recap = parsed.get("chapter_summary") or chapter_recap
+            final_recap = chapter_recap
+        else:
+            print(f"[{slot_key}] Chapter {ch}/3 fallback used")
+            all_scenes.extend(get_fallback_scenes()[:22])
+        time.sleep(2)
+
     return {
-        "episode": 1,
-        "series_title": "सप्तलोक के योद्धा (Warriors of the Seven Realms)",
-        "protagonist": "आर्यन (Aryan)",
-        "summary_so_far": "एक साधारण गाँव का युवक आर्यन, जिसके भीतर प्राचीन अग्नि-अस्त्र की सोई हुई शक्ति जागने वाली है।",
-        "used_titles": [],
+        "series_title": final_series,
+        "episode_title": final_ep,
+        "description": final_desc,
+        "recap_summary": final_recap,
+        "scenes": all_scenes,
     }
 
 
-def save_progress(progress: dict):
-    with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
-        json.dump(progress, f, ensure_ascii=False, indent=2)
+def download_anime_image(prompt_text, out_path, seed):
+    encoded = urllib.parse.quote(f"{prompt_text}, masterpiece anime key visual, vibrant lighting")
+    url = f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&seed={seed}&nologo=true"
+    try:
+        r = requests.get(url, timeout=30)
+        if r.status_code == 200 and len(r.content) > 12000:
+            img = Image.open(io.BytesIO(r.content)).convert("RGB")
+            img = img.resize((1280, 720), Image.Resampling.BILINEAR)
+            img.save(out_path, quality=86)
+            return True
+    except Exception as e:
+        print("Image fetch warning:", e)
+
+    img = Image.new("RGB", (1280, 720), (14, 18, 32))
+    draw = ImageDraw.Draw(img)
+    for i in range(0, 720, 12):
+        shade = int(14 + (i / 720) * 28)
+        draw.line([(0, i), (1280, i)], fill=(shade, shade + 6, shade + 24), width=12)
+    img.save(out_path)
+    return False
 
 
-# ==========================================
-# 3. GEMINI STORY & METADATA GENERATION
-# ==========================================
-def generate_episode_script(progress: dict) -> dict:
-    if not GEMINI_API_KEY:
-        raise ValueError("GEMINI_API_KEY is missing in GitHub Secrets!")
+def make_fast_scene_clip(img_path, duration, shift_left=True):
+    img = Image.open(img_path).convert("RGB").resize((1344, 756), Image.Resampling.BILINEAR)
+    arr = np.array(img)
+    base = ImageClip(arr).set_duration(duration)
+    if shift_left:
+        return base.set_position(lambda t: (int(-64 * (t / max(duration, 0.1))), -18))
+    return base.set_position(lambda t: (int(-64 + 64 * (t / max(duration, 0.1))), -18))
 
-    genai.configure(api_key=GEMINI_API_KEY)
-    model = genai.GenerativeModel(
-        model_name="gemini-2.5-flash",
-        generation_config={
-            "response_mime_type": "application/json",
-            "temperature": 0.85,
-        },
+
+async def generate_scene_audio(text, voice_name, out_path):
+    comm = edge_tts.Communicate(text, voice_name, rate="+0%", pitch="+0Hz")
+    await comm.save(out_path)
+
+
+def generate_epic_bgm(duration, fps=44100):
+    total_samples = int(fps * duration)
+    t = np.linspace(0, duration, total_samples, endpoint=False)
+    freqs = [73.42, 110.0, 146.83, 220.0]
+    wave = np.zeros_like(t)
+    for f in freqs:
+        wave += np.sin(2 * np.pi * f * t)
+    pulse = 0.6 + 0.4 * np.sin(2 * np.pi * 0.2 * t)
+    wave = (wave / len(freqs)) * pulse * 0.032
+    fade = min(int(fps * 2.0), total_samples // 4)
+    if fade > 0:
+        wave[:fade] *= np.linspace(0, 1, fade)
+        wave[-fade:] *= np.linspace(1, 0, fade)
+    stereo = np.column_stack([wave, wave])
+    return AudioArrayClip(stereo, fps=fps).set_duration(duration)
+
+
+def format_srt_time(seconds):
+    ms = int(round((seconds - int(seconds)) * 1000))
+    total_sec = int(seconds)
+    hrs = total_sec // 3600
+    mins = (total_sec % 3600) // 60
+    secs = total_sec % 60
+    return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
+
+
+def make_english_subtitle(phrase, font):
+    img = Image.new("RGBA", (1280, 140), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([140, 18, 1140, 122], radius=18, fill=(8, 10, 18, 185))
+    draw.text(
+        (640, 70),
+        phrase,
+        font=font,
+        fill="#FFFFFF",
+        anchor="mm",
+        stroke_width=2,
+        stroke_fill="#000000",
     )
-
-    ep_num = progress.get("episode", 1)
-    series_title = progress.get("series_title", "Realm of Legends")
-    summary_so_far = progress.get("summary_so_far", "")
-    used_titles = progress.get("used_titles", [])[-15:]
-
-    prompt = f"""
-You are a master Hindi fantasy/cultivation/anime storyteller for the YouTube channel "{CHANNEL_TITLE}".
-Write Episode {ep_num} of the ongoing epic series "{series_title}".
-
-Story summary so far:
-{summary_so_far}
-
-Previously used episode titles (DO NOT repeat these):
-{json.dumps(used_titles, ensure_ascii=False)}
-
-Requirements:
-1. Language: Natural, gripping spoken Hindi (Devanagari script) suitable for dramatic voiceover narration. No English words mixed into the narration script.
-2. Length: Around 550 to 700 words (approx 4 to 5 minutes of dramatic narration).
-3. Structure:
-   - Strong hook in the first 2 sentences.
-   - Rising action, martial/magical battle or mystery, emotional stakes, and a cliffhanger ending for Episode {ep_num + 1}.
-4. Strictly DO NOT use '<' or '>' symbols anywhere in title, description, or script.
-5. Return ONLY valid JSON with these exact keys:
-{{
-  "youtube_title": "Catchy Hindi + Hinglish title with Episode {ep_num} (max 85 chars, no < or >)",
-  "youtube_description": "Engaging 2-paragraph Hindi/English summary + hashtags (max 1500 chars, no < or >)",
-  "tags": ["Realm of Legends", "Hindi Kahani", "Fantasy Story", "Episode {ep_num}"],
-  "narration_script": "Full Hindi narration text in Devanagari only, clean paragraphs.",
-  "scene_mood": "fire" or "mystic" or "storm" or "gold",
-  "updated_summary": "Updated 3-4 sentence summary including events of Episode {ep_num} for the next episode."
-}}
-"""
-
-    response = model.generate_content(prompt)
-    raw_text = response.text.strip()
-    if raw_text.startswith("```"):
-        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.DOTALL).strip()
-    return json.loads(raw_text)
+    return np.array(img)
 
 
-# ==========================================
-# 4. HINDI VOICEOVER GENERATION (EDGE-TTS)
-# ==========================================
-async def _synthesize_tts(text: str, out_path: str):
-    communicate = edge_tts.Communicate(text, VOICE_NAME, rate="-4%", pitch="-2Hz")
-    await communicate.save(out_path)
-
-
-def create_voiceover(script_text: str, out_path: str) -> float:
-    clean_speech = re.sub(r"[#*`_<>]", "", script_text).strip()
-    asyncio.run(_synthesize_tts(clean_speech, out_path))
-    audio = AudioFileClip(out_path)
-    duration = audio.duration
-    audio.close()
-    return duration
-
-
-# ==========================================
-# 5. DYNAMIC ANIME-STYLE BACKGROUND RENDERER
-# ==========================================
-MOOD_PALETTES = {
-    "fire": ((18, 6, 12), (120, 28, 14), (255, 145, 45)),
-    "mystic": ((10, 12, 34), (42, 24, 98), (110, 195, 255)),
-    "storm": ((8, 16, 24), (24, 58, 78), (140, 225, 245)),
-    "gold": ((22, 16, 6), (96, 68, 16), (255, 215, 95)),
-}
-
-
-def build_base_artwork(width: int, height: int, mood: str, ep_num: int) -> np.ndarray:
-    c1, c2, accent = MOOD_PALETTES.get(mood, MOOD_PALETTES["mystic"])
-    y = np.linspace(0, 1, height)[:, None]
-    x = np.linspace(0, 1, width)[None, :]
-
-    dist = np.sqrt((x - 0.5) ** 2 + (y - 0.42) ** 2)
-    blend = np.clip(1.0 - dist * 1.35, 0, 1)
-
-    img_arr = np.zeros((height, width, 3), dtype=np.float32)
-    for ch in range(3):
-        base_grad = c1[ch] * (1 - y) + c2[ch] * y
-        img_arr[:, :, ch] = base_grad * (1 - 0.55 * blend) + accent[ch] * (0.45 * blend)
-
-    img = Image.fromarray(np.clip(img_arr, 0, 255).astype(np.uint8))
-    draw = ImageDraw.Draw(img, "RGBA")
-
-    rng = random.Random(ep_num * 101)
-    cx, cy = width // 2, int(height * 0.44)
-    for r in range(140, 520, 75):
-        alpha = max(12, 48 - r // 14)
-        draw.ellipse(
-            [cx - r, cy - r, cx + r, cy + r],
-            outline=(accent[0], accent[1], accent[2], alpha),
-            width=3,
-        )
-
-    for _ in range(95):
-        px = rng.randint(40, width - 40)
-        py = rng.randint(40, height - 40)
-        pr = rng.randint(2, 7)
-        pa = rng.randint(50, 170)
-        draw.ellipse(
-            [px - pr, py - pr, px + pr, py + pr],
-            fill=(accent[0], accent[1], accent[2], pa),
-        )
-
-    img = img.filter(ImageFilter.GaussianBlur(radius=1.2))
-    return np.array(img, dtype=np.uint8)
-
-
-def render_video(audio_path: str, video_path: str, mood: str, ep_num: int):
-    W, H = 1280, 720
-    CW, CH = 1408, 792
-    canvas = build_base_artwork(CW, CH, mood, ep_num)
-
-    audio = AudioFileClip(audio_path)
-    duration = audio.duration
-
-    rng = random.Random(ep_num * 777)
-    particles = [
-        (
-            rng.uniform(0, W),
-            rng.uniform(0, H),
-            rng.uniform(12, 34),
-            rng.uniform(0, 2 * math.pi),
-            rng.randint(2, 4),
-        )
-        for _ in range(40)
-    ]
-    accent = MOOD_PALETTES.get(mood, MOOD_PALETTES["mystic"])[2]
-
-    def make_frame(t):
-        progress_ratio = t / max(duration, 0.1)
-        zoom = 1.0 + 0.08 * math.sin(progress_ratio * math.pi)
-        crop_w = int(W / zoom)
-        crop_h = int(H / zoom)
-        max_x = CW - crop_w
-        max_y = CH - crop_h
-        x0 = int(max_x * (0.5 + 0.35 * math.sin(t * 0.15)))
-        y0 = int(max_y * (0.5 + 0.35 * math.cos(t * 0.12)))
-
-        cropped = canvas[y0 : y0 + crop_h, x0 : x0 + crop_w]
-        frame_img = Image.fromarray(cropped).resize((W, H), Image.BILINEAR)
-        draw = ImageDraw.Draw(frame_img, "RGBA")
-
-        for px, py, speed, phase, rad in particles:
-            ny = (py - t * speed) % H
-            nx = (px + math.sin(t * 0.8 + phase) * 18) % W
-            draw.ellipse(
-                [nx - rad, ny - rad, nx + rad, ny + rad],
-                fill=(accent[0], accent[1], accent[2], 140),
-            )
-
-        return np.array(frame_img)
-
-    clip = VideoClip(make_frame, duration=duration).set_audio(audio)
-    clip.write_videofile(
-        video_path,
-        fps=24,
-        codec="libx264",
-        audio_codec="aac",
-        preset="veryfast",
-        threads=4,
-        logger="bar",
+def make_channel_watermark():
+    img = Image.new("RGBA", (300, 50), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    font_path = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
+    try:
+        fnt = ImageFont.truetype(font_path, 19)
+    except Exception:
+        fnt = ImageFont.load_default()
+    draw.rounded_rectangle(
+        [6, 6, 294, 44],
+        radius=14,
+        fill=(12, 14, 24, 175),
+        outline=(255, 200, 60, 190),
+        width=2,
     )
-    clip.close()
-    audio.close()
+    draw.text((150, 25), "REALM OF LEGENDS", fill="#FFD700", font=fnt, anchor="mm")
+    return np.array(img)
 
 
-# ==========================================
-# 6. YOUTUBE UPLOAD WITH SAFE METADATA
-# ==========================================
-def get_youtube_service():
-    if not TOKEN_JSON_STR:
-        raise ValueError("TOKEN_JSON_2 is missing in GitHub Secrets!")
-    token_data = json.loads(TOKEN_JSON_STR)
-    creds = Credentials.from_authorized_user_info(token_data)
-    if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-    return build("youtube", "v3", credentials=creds)
+def get_next_publish_iso(hour_ist, minute_ist):
+    ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    now_ist = datetime.datetime.now(ist)
+    target = now_ist.replace(hour=hour_ist, minute=minute_ist, second=0, microsecond=0)
+    if target <= now_ist + datetime.timedelta(minutes=15):
+        target += datetime.timedelta(days=1)
+    return target.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def upload_to_youtube(video_path: str, title: str, description: str, tags: list) -> str:
-    youtube = get_youtube_service()
-
-    safe_title = sanitize_youtube_text(
-        title, max_len=95, fallback="Realm of Legends - New Episode"
-    )
-    safe_description = sanitize_youtube_text(
+def upload_scheduled_video(youtube, video_path, srt_path, title, description, tags, publish_at_iso):
+    safe_title = sanitize_yt_text(title, 95, fallback="Realm of Legends - Full Fantasy Anime Saga")
+    safe_desc = sanitize_yt_text(
         description,
-        max_len=4800,
-        fallback="Realm of Legends Hindi Fantasy Story Series.",
+        4800,
+        fallback="Watch the latest full-length fantasy anime saga on Realm of Legends.",
     )
-    safe_tags = sanitize_tags(tags)
-
-    print(f"Uploading Title ({len(safe_title)} chars): {safe_title}")
-    print(f"Uploading Description ({len(safe_description)} chars)")
+    safe_tags = sanitize_yt_tags(tags)
 
     body = {
         "snippet": {
             "title": safe_title,
-            "description": safe_description,
+            "description": safe_desc,
             "tags": safe_tags,
             "categoryId": "24",
-            "defaultLanguage": "hi",
-            "defaultAudioLanguage": "hi",
+            "defaultLanguage": "en",
+            "defaultAudioLanguage": "en",
         },
         "status": {
-            "privacyStatus": "public",
+            "privacyStatus": "private",
+            "publishAt": publish_at_iso,
             "selfDeclaredMadeForKids": False,
         },
     }
-
-    media = MediaFileUpload(video_path, chunksize=4 * 1024 * 1024, resumable=True)
+    media = MediaFileUpload(video_path, chunksize=5 * 1024 * 1024, resumable=True)
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-
     response = None
     while response is None:
-        status, response = request.next_chunk()
-        if status:
-            print(f"Upload progress: {int(status.progress() * 100)}%")
+        _, response = request.next_chunk()
+    vid_id = response.get("id")
+    print(f"Uploaded & Scheduled for {publish_at_iso}! Video ID:", vid_id)
 
-    video_id = response.get("id")
-    print(f"SUCCESS! Video uploaded: [https://youtu.be/](https://youtu.be/){video_id}")
-    return video_id
+    if vid_id and os.path.exists(srt_path):
+        try:
+            cap_body = {
+                "snippet": {
+                    "videoId": vid_id,
+                    "language": "en",
+                    "name": "English",
+                    "isDraft": False,
+                }
+            }
+            cap_media = MediaFileUpload(srt_path, mimetype="application/octet-stream", resumable=False)
+            youtube.captions().insert(part="snippet", body=cap_body, media_body=cap_media).execute()
+            print("English CC track attached!")
+        except Exception as e:
+            print("Caption upload note:", e)
+
+    return vid_id
 
 
-# ==========================================
-# 7. MAIN PIPELINE
-# ==========================================
-def main():
-    progress = load_progress()
-    ep_num = progress.get("episode", 1)
-    print(f"=== Starting Generation for Episode {ep_num} ===")
+def run_slot(youtube, slot_key, state):
+    slot_cfg = SLOTS[slot_key]
+    slot_state = state[slot_key]
+    print(f"\n=== Running {slot_cfg['label']} ===")
 
-    story_data = generate_episode_script(progress)
-    title = story_data.get("youtube_title", f"Realm of Legends | Episode {ep_num}")
-    description = story_data.get("youtube_description", "")
-    tags = story_data.get("tags", [])
-    script = story_data.get("narration_script", "")
-    mood = story_data.get("scene_mood", "mystic")
+    story = generate_long_episode_script(slot_key, slot_cfg, slot_state)
+    series_title = story.get("series_title") or slot_state["series_title"] or "Realm Legends"
+    ep_title = story.get("episode_title") or f"{series_title} - Part {slot_state['part']}"
+    eng_desc = story.get("description", "")
+    scenes = story.get("scenes", [])
 
-    if not script:
-        raise ValueError("Gemini returned empty narration script.")
-
-    print("Generating Hindi voiceover...")
-    dur = create_voiceover(script, TEMP_AUDIO)
-    print(f"Audio ready ({dur:.1f}s). Rendering video...")
-
-    render_video(TEMP_AUDIO, OUTPUT_VIDEO, mood, ep_num)
-    print(f"Video ready: {OUTPUT_VIDEO}")
-
+    font_path = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
     try:
-        upload_to_youtube(OUTPUT_VIDEO, title, description, tags)
-    except HttpError as e:
-        print(f"YouTube API Error: {e}")
-        raise
+        sub_font = ImageFont.truetype(font_path, 28)
+    except Exception:
+        sub_font = ImageFont.load_default()
 
-    used_titles = progress.get("used_titles", [])
-    used_titles.append(title)
-    progress["episode"] = ep_num + 1
-    progress["summary_so_far"] = story_data.get(
-        "updated_summary", progress.get("summary_so_far", "")
+    video_segments = []
+    audio_segments = []
+    sub_overlays = []
+    srt_entries = []
+    srt_idx = 1
+    cur_time = 0.0
+
+    for idx, sc in enumerate(scenes):
+        narration = (sc.get("narration") or "").replace("*", "").strip()
+        img_prompt = sc.get("image_prompt", "epic anime fantasy landscape")
+        if not narration:
+            continue
+
+        aud_file = f"{slot_key}_aud_{idx}.mp3"
+        img_file = f"{slot_key}_img_{idx}.jpg"
+        asyncio.run(generate_scene_audio(narration, slot_cfg["voice"], aud_file))
+        download_anime_image(img_prompt, img_file, seed=random.randint(1000, 999999))
+
+        ac = AudioFileClip(aud_file)
+        dur = ac.duration + 0.35
+        audio_segments.append(ac)
+        silence = AudioArrayClip(
+            np.zeros((int(44100 * 0.35), 2), dtype=np.float32), fps=44100
+        ).set_duration(0.35)
+        audio_segments.append(silence)
+
+        vc = make_fast_scene_clip(img_file, dur, shift_left=(idx % 2 == 0))
+        video_segments.append(vc)
+
+        words = narration.split()
+        chunks = [" ".join(words[i : i + 8]) for i in range(0, len(words), 8)]
+        if chunks:
+            c_dur = ac.duration / len(chunks)
+            for c_i, chunk in enumerate(chunks):
+                t_start = cur_time + c_i * c_dur
+                t_end = t_start + c_dur
+                sub_arr = make_english_subtitle(chunk, sub_font)
+                sc_clip = (
+                    ImageClip(sub_arr)
+                    .set_start(t_start)
+                    .set_duration(c_dur)
+                    .set_position(("center", 550))
+                )
+                sub_overlays.append(sc_clip)
+                srt_entries.append(
+                    f"{srt_idx}\n{format_srt_time(t_start)} --> {format_srt_time(t_end)}\n{chunk}\n"
+                )
+                srt_idx += 1
+
+        cur_time += dur
+
+    full_voice = concatenate_audioclips(audio_segments)
+    total_dur = full_voice.duration
+    bgm = generate_epic_bgm(total_dur)
+    final_audio = CompositeAudioClip([full_voice, bgm]).set_duration(total_dur)
+
+    main_visual = concatenate_videoclips(video_segments, method="compose").set_duration(total_dur)
+    watermark = (
+        ImageClip(make_channel_watermark())
+        .set_position((955, 22))
+        .set_duration(total_dur)
     )
-    progress["used_titles"] = used_titles[-30:]
-    save_progress(progress)
-    print(f"Updated progress.json to Episode {ep_num + 1}")
+
+    final_video = (
+        CompositeVideoClip([main_visual, watermark] + sub_overlays, size=(1280, 720))
+        .set_audio(final_audio)
+        .set_duration(total_dur)
+    )
+
+    out_mp4 = f"{slot_key}_episode.mp4"
+    out_srt = f"{slot_key}_episode.srt"
+    with open(out_srt, "w", encoding="utf-8") as sf:
+        sf.write("\n".join(srt_entries))
+
+    final_video.write_videofile(
+        out_mp4,
+        fps=15,
+        codec="libx264",
+        audio_codec="aac",
+        preset="ultrafast",
+        threads=4,
+    )
+
+    season = slot_state["season"]
+    part = slot_state["part"]
+    yt_title = f"{ep_title} | {series_title} S{season} Ep{part} | Full Fantasy Anime Saga"
+    if not eng_desc:
+        eng_desc = (
+            f"Watch {series_title} (Season {season}, Episode {part}) on Realm of Legends. "
+            "An epic full-length martial arts, dungeon system, and fantasy web novel audio-visual saga."
+        )
+
+    yt_desc = (
+        f"{series_title} — Season {season}, Episode {part}\n"
+        f"Channel: Realm of Legends\n\n"
+        f"{eng_desc}\n\n"
+        "----------------------------------------\n"
+        "Tip: Click CC (Subtitles) → Settings → Auto-Translate to watch with Hindi or any language captions.\n"
+        "----------------------------------------\n"
+        "#RealmOfLegends #AnimeStory #ManhwaRecap #FantasyStory #WebNovel #Cultivation"
+    )
+    yt_tags = [
+        "Realm of Legends",
+        "Anime Story",
+        "Manhwa Recap",
+        "Fantasy Web Novel",
+        "Cultivation Story",
+        series_title,
+    ]
+
+    publish_iso = get_next_publish_iso(slot_cfg["publish_hour_ist"], slot_cfg["publish_min_ist"])
+    upload_scheduled_video(youtube, out_mp4, out_srt, yt_title, yt_desc, yt_tags, publish_iso)
+
+    slot_state["series_title"] = series_title
+    slot_state["last_summary"] = story.get("recap_summary", slot_state["last_summary"])
+    if part >= 5:
+        slot_state["season"] = season + 1
+        slot_state["part"] = 1
+        if series_title not in slot_state["used_titles"]:
+            slot_state["used_titles"].append(series_title)
+        slot_state["series_title"] = ""
+    else:
+        slot_state["part"] = part + 1
+
+
+def main():
+    ensure_workflow_synced()
+    youtube = verify_youtube_token()
+    mode = os.environ.get("RUN_MODE", "ALL").strip().lower()
+    state = load_progress()
+
+    if mode in SLOTS:
+        run_slot(youtube, mode, state)
+    else:
+        for slot_key in ["morning", "afternoon", "evening"]:
+            try:
+                run_slot(youtube, slot_key, state)
+                time.sleep(5)
+            except Exception as e:
+                print(f"[{slot_key}] Slot error:", e)
+
+    save_progress(state)
 
 
 if __name__ == "__main__":
