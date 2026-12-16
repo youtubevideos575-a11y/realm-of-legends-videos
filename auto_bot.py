@@ -6,15 +6,13 @@ import math
 import time
 import random
 import asyncio
-import datetime
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 import edge_tts
 from moviepy.editor import VideoClip, AudioFileClip
-from google import genai
-from google.genai import types
+import google.generativeai as genai
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
@@ -31,14 +29,13 @@ OUTPUT_VIDEO = "evening_episode.mp4"
 TEMP_AUDIO = "narration.mp3"
 
 CHANNEL_TITLE = "Realm of Legends"
-VOICE_NAME = "hi-IN-MadhurNeural"  # Deep male Hindi storytelling voice
+VOICE_NAME = "hi-IN-MadhurNeural"
 
 
 def sanitize_youtube_text(text: str, max_len: int, fallback: str = "") -> str:
     """Removes invalid YouTube characters (<, >, control chars) and enforces length."""
     if not text:
         return fallback
-    # Remove angle brackets and null/control characters
     cleaned = text.replace("<", "").replace(">", "")
     cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
@@ -95,7 +92,15 @@ def generate_episode_script(progress: dict) -> dict:
     if not GEMINI_API_KEY:
         raise ValueError("GEMINI_API_KEY is missing in GitHub Secrets!")
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    genai.configure(api_key=GEMINI_API_KEY)
+    model = genai.GenerativeModel(
+        model_name="gemini-2.5-flash",
+        generation_config={
+            "response_mime_type": "application/json",
+            "temperature": 0.85,
+        },
+    )
+
     ep_num = progress.get("episode", 1)
     series_title = progress.get("series_title", "Realm of Legends")
     summary_so_far = progress.get("summary_so_far", "")
@@ -129,18 +134,11 @@ Requirements:
 }}
 """
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.85,
-        ),
-    )
-
+    response = model.generate_content(prompt)
     raw_text = response.text.strip()
-    data = json.loads(raw_text)
-    return data
+    if raw_text.startswith("```"):
+        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.DOTALL).strip()
+    return json.loads(raw_text)
 
 
 # ==========================================
@@ -176,7 +174,6 @@ def build_base_artwork(width: int, height: int, mood: str, ep_num: int) -> np.nd
     y = np.linspace(0, 1, height)[:, None]
     x = np.linspace(0, 1, width)[None, :]
 
-    # Smooth radial + vertical gradient
     dist = np.sqrt((x - 0.5) ** 2 + (y - 0.42) ** 2)
     blend = np.clip(1.0 - dist * 1.35, 0, 1)
 
@@ -188,7 +185,6 @@ def build_base_artwork(width: int, height: int, mood: str, ep_num: int) -> np.nd
     img = Image.fromarray(np.clip(img_arr, 0, 255).astype(np.uint8))
     draw = ImageDraw.Draw(img, "RGBA")
 
-    # Energy aura rings & floating embers/orbs (deterministic per episode)
     rng = random.Random(ep_num * 101)
     cx, cy = width // 2, int(height * 0.44)
     for r in range(140, 520, 75):
@@ -215,14 +211,12 @@ def build_base_artwork(width: int, height: int, mood: str, ep_num: int) -> np.nd
 
 def render_video(audio_path: str, video_path: str, mood: str, ep_num: int):
     W, H = 1280, 720
-    # Slightly oversized canvas for smooth slow zoom/pan motion
     CW, CH = 1408, 792
     canvas = build_base_artwork(CW, CH, mood, ep_num)
 
     audio = AudioFileClip(audio_path)
     duration = audio.duration
 
-    # Precompute particle positions for gentle floating motion
     rng = random.Random(ep_num * 777)
     particles = [
         (
@@ -238,7 +232,6 @@ def render_video(audio_path: str, video_path: str, mood: str, ep_num: int):
 
     def make_frame(t):
         progress_ratio = t / max(duration, 0.1)
-        # Slow cinematic zoom-in + subtle drift
         zoom = 1.0 + 0.08 * math.sin(progress_ratio * math.pi)
         crop_w = int(W / zoom)
         crop_h = int(H / zoom)
@@ -309,7 +302,7 @@ def upload_to_youtube(video_path: str, title: str, description: str, tags: list)
             "title": safe_title,
             "description": safe_description,
             "tags": safe_tags,
-            "categoryId": "24",  # Entertainment
+            "categoryId": "24",
             "defaultLanguage": "hi",
             "defaultAudioLanguage": "hi",
         },
@@ -329,7 +322,7 @@ def upload_to_youtube(video_path: str, title: str, description: str, tags: list)
             print(f"Upload progress: {int(status.progress() * 100)}%")
 
     video_id = response.get("id")
-    print(f"SUCCESS! Video uploaded: https://youtu.be/{video_id}")
+    print(f"SUCCESS! Video uploaded: [https://youtu.be/](https://youtu.be/){video_id}")
     return video_id
 
 
@@ -364,7 +357,6 @@ def main():
         print(f"YouTube API Error: {e}")
         raise
 
-    # Update progress only after successful upload
     used_titles = progress.get("used_titles", [])
     used_titles.append(title)
     progress["episode"] = ep_num + 1
