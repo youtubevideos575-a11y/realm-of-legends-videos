@@ -145,6 +145,15 @@ def save_progress(state):
         print("Progress save warning:", e)
 
 
+def parse_token_json(raw_token):
+    cleaned = raw_token.strip()
+    try:
+        return json.loads(cleaned, strict=False)
+    except Exception:
+        sanitized = re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
+        return json.loads(sanitized, strict=False)
+
+
 def extract_json_object(text):
     cleaned = text.replace("```json", "").replace("```", "").strip()
     match = re.search(r"\{.*\}", cleaned, re.DOTALL)
@@ -394,7 +403,7 @@ def upload_scheduled_video(video_path, srt_path, title, description, tags, publi
     if not token_str:
         print("TOKEN_JSON_2 secret missing, skipping upload.")
         return None
-    token_info = json.loads(token_str)
+    token_info = parse_token_json(token_str)
     creds = Credentials.from_authorized_user_info(token_info)
     youtube = build("youtube", "v3", credentials=creds)
     body = {
