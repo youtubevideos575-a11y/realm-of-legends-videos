@@ -81,6 +81,7 @@ SLOTS = {
     "morning": {
         "label": "Morning Slot (Manhwa / Martial Arts Mega Saga)",
         "style": "Martial Arts Cultivation and Murim Manhwa style epic long-form saga",
+        "default_hero": "young male martial artist with messy black hair, sharp golden eyes, dark blue traditional murim robe, silver katana",
         "voice": "en-US-AndrewNeural",
         "publish_hour_ist": 8,
         "publish_min_ist": 0,
@@ -88,6 +89,7 @@ SLOTS = {
     "afternoon": {
         "label": "Afternoon Slot (100% AI Original Fantasy Mega Saga)",
         "style": "Level-Up System Fantasy and Dungeon Hunter original long-form series",
+        "default_hero": "young male dungeon hunter with silver-white hair, glowing cyan eyes, sleek black tactical armor coat, twin daggers",
         "voice": "en-US-AvaNeural",
         "publish_hour_ist": 13,
         "publish_min_ist": 0,
@@ -95,6 +97,7 @@ SLOTS = {
     "evening": {
         "label": "Evening Slot (Web Novel Reincarnation Mega Saga)",
         "style": "Dark Reincarnation and Ancient Magic Web Novel long-form saga",
+        "default_hero": "young aristocratic mage with crimson-streaked dark hair, violet glowing eyes, ornate black and gold royal cloak",
         "voice": "en-US-AndrewNeural",
         "publish_hour_ist": 19,
         "publish_min_ist": 0,
@@ -156,6 +159,7 @@ def load_progress():
     default_state = {
         slot: {
             "series_title": "",
+            "hero_appearance": "",
             "season": 1,
             "part": 1,
             "last_summary": "A new journey begins.",
@@ -246,27 +250,27 @@ def call_gemini_json(prompt, api_key, slot_key):
     return None
 
 
-def get_fallback_scenes():
+def get_fallback_scenes(hero_desc):
     base = [
         {
             "narration": "In the dead of night, when every warrior of the shattered kingdom had surrendered to despair, a blinding blue aura erupted atop the misty mountain peak and shook the entire valley below.",
-            "image_prompt": "anime warrior standing on misty mountain peak at night with glowing blue aura, cinematic 16:9",
+            "image_prompt": f"{hero_desc}, standing on misty mountain peak at night with glowing aura, cinematic 16:9",
         },
         {
-            "narration": "Cast out from the royal palace for years as a powerless outcast, the young swordsman now stood with blazing golden eyes and an ancient bloodline roaring inside his veins.",
-            "image_prompt": "young martial artist with glowing golden eyes in ancient temple ruins, dramatic lighting, anime art",
+            "narration": "Cast out from the royal palace for years as a powerless outcast, the young protagonist now stood resolute with an ancient bloodline roaring inside his veins.",
+            "image_prompt": f"{hero_desc}, standing in ancient temple ruins, dramatic lighting, anime art",
         },
         {
-            "narration": "Ten thousand shadow soldiers marched across the gorge in dark armor, yet the lone warrior did not take a single step backward as he gripped the hilt of his ancestral blade.",
-            "image_prompt": "massive dark army in valley facing lone silhouetted swordsman, epic fantasy anime scene",
+            "narration": "Ten thousand shadow soldiers marched across the gorge in dark armor, yet the lone warrior did not take a single step backward as he prepared to strike.",
+            "image_prompt": f"massive dark army in valley facing {hero_desc}, epic fantasy anime scene",
         },
         {
-            "narration": "The instant he drew the luminous sword from its scabbard, crimson lightning split the storm clouds overhead and howling winds tore across the stone battlefield.",
-            "image_prompt": "anime hero unsheathing luminous energy sword with lightning in stormy sky, wide shot",
+            "narration": "The instant he unleashed his hidden power, crimson lightning split the storm clouds overhead and howling winds tore across the stone battlefield.",
+            "image_prompt": f"{hero_desc}, unleashing luminous energy attack with lightning in stormy sky, wide shot",
         },
         {
-            "narration": "With a single crescent slash, the vanguard of the enemy legion shattered into dust, sending a shockwave of pure spiritual energy echoing across the empire.",
-            "image_prompt": "shockwave of blue energy blasting across battlefield, dynamic anime action frame",
+            "narration": "With a single devastating strike, the vanguard of the enemy legion shattered into dust, sending a shockwave of pure spiritual energy echoing across the empire.",
+            "image_prompt": f"{hero_desc}, shockwave of energy blasting across battlefield, dynamic anime action frame",
         },
         {
             "narration": "Yet this triumph was merely the opening move, for high above the clouds on an obsidian throne, the true Sovereign of Shadows smiled and awakened his deadliest general.",
@@ -281,17 +285,21 @@ def generate_long_episode_script(slot_key, slot_cfg, slot_state):
     season = slot_state["season"]
     part = slot_state["part"]
     series_title = slot_state["series_title"]
+    hero_appearance = slot_state.get("hero_appearance") or slot_cfg["default_hero"]
     last_summary = slot_state["last_summary"]
     used = ", ".join(slot_state["used_titles"][-20:]) or "none"
 
     if part == 1 or not series_title:
         arc_instruction = (
             f"Create a brand new original series in the style of: {slot_cfg['style']}. "
-            f"Do NOT reuse these series titles: [{used}]. This is Season {season}, Part 1."
+            f"Do NOT reuse these series titles: [{used}]. This is Season {season}, Part 1. "
+            "Also define a unique, consistent main protagonist visual design in 'hero_appearance' matching their starting age in the story."
         )
     else:
         arc_instruction = (
             f"Continue the ongoing series '{series_title}' (Season {season}, Part {part} of 5). "
+            f"Previous protagonist look: '{hero_appearance}'. "
+            "Keep the SAME face, hair color, and eye color, ONLY update age (e.g., child to teenager to adult warrior) and outfit/armor if time passed or the hero grew stronger in the story. "
             f"Previous episode recap: {last_summary}."
         )
 
@@ -310,12 +318,12 @@ def generate_long_episode_script(slot_key, slot_cfg, slot_state):
         elif ch == 2:
             ch_goal = (
                 f"Continue '{final_series}' (Season {season}, Part {part}), writing Chapter 2 of 3 (Deep Lore, Betrayal & Escalation). "
-                f"Events so far in Chapter 1: {chapter_recap}."
+                f"Protagonist look: '{hero_appearance}'. Events so far in Chapter 1: {chapter_recap}."
             )
         else:
             ch_goal = (
                 f"Conclude '{final_series}' (Season {season}, Part {part}), writing Chapter 3 of 3 (Climax Battle & Cliffhanger). "
-                f"Events so far in Chapter 2: {chapter_recap}."
+                f"Protagonist look: '{hero_appearance}'. Events so far in Chapter 2: {chapter_recap}."
             )
 
         prompt = (
@@ -323,12 +331,13 @@ def generate_long_episode_script(slot_key, slot_cfg, slot_state):
             f"{ch_goal} "
             "Return ONLY valid JSON with these exact keys:\n"
             '1. "series_title": Catchy English series title (3-5 words).\n'
-            '2. "episode_title": Engaging English YouTube episode title (6-10 words).\n'
-            '3. "description": Detailed 3-paragraph YouTube description written completely in English (do not use < or > characters).\n'
-            '4. "chapter_summary": 2-sentence English summary of what happened in this chapter.\n'
-            '5. "scenes": A list of 22 scene objects, each having:\n'
+            '2. "hero_appearance": Fixed 15-word visual description of the main hero (age, hair color, eye color, outfit, weapon) so every scene draws the exact same character.\n'
+            '3. "episode_title": Engaging English YouTube episode title (6-10 words).\n'
+            '4. "description": Detailed 3-paragraph YouTube description written completely in English (do not use < or > characters).\n'
+            '5. "chapter_summary": 2-sentence English summary of what happened in this chapter.\n'
+            '6. "scenes": A list of 22 scene objects, each having:\n'
             '   - "narration": Dramatic English storytelling paragraph (58-68 English words per scene, natural pacing with commas, no emojis, no markdown).\n'
-            '   - "image_prompt": Detailed anime/manhwa cinematic illustration prompt in English (no text/words in image, 16:9 widescreen).'
+            '   - "image_prompt": Detailed anime/manhwa cinematic illustration prompt in English featuring the protagonist in action (no text/words in image, 16:9 widescreen).'
         )
 
         parsed = call_gemini_json(prompt, api_key, f"{slot_key}-ch{ch}")
@@ -337,17 +346,19 @@ def generate_long_episode_script(slot_key, slot_cfg, slot_state):
             all_scenes.extend(parsed["scenes"])
             if ch == 1:
                 final_series = parsed.get("series_title") or final_series
+                hero_appearance = parsed.get("hero_appearance") or hero_appearance
                 final_ep = parsed.get("episode_title") or final_ep
                 final_desc = parsed.get("description") or final_desc
             chapter_recap = parsed.get("chapter_summary") or chapter_recap
             final_recap = chapter_recap
         else:
             print(f"[{slot_key}] Chapter {ch}/3 fallback used")
-            all_scenes.extend(get_fallback_scenes()[:22])
+            all_scenes.extend(get_fallback_scenes(hero_appearance)[:22])
         time.sleep(10)
 
     return {
         "series_title": final_series,
+        "hero_appearance": hero_appearance,
         "episode_title": final_ep,
         "description": final_desc,
         "recap_summary": final_recap,
@@ -355,18 +366,27 @@ def generate_long_episode_script(slot_key, slot_cfg, slot_state):
     }
 
 
-def download_anime_image(prompt_text, out_path, seed):
-    encoded = urllib.parse.quote(f"{prompt_text}, masterpiece anime key visual, vibrant lighting")
-    url = f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&seed={seed}&nologo=true"
-    try:
-        r = requests.get(url, timeout=30)
-        if r.status_code == 200 and len(r.content) > 12000:
-            img = Image.open(io.BytesIO(r.content)).convert("RGB")
-            img = img.resize((1280, 720), Image.Resampling.BILINEAR)
-            img.save(out_path, quality=86)
-            return True
-    except Exception as e:
-        print("Image fetch warning:", e)
+def download_anime_image(prompt_text, hero_appearance, out_path, seed):
+    full_prompt = (
+        f"anime key visual, {hero_appearance}, {prompt_text}, "
+        "manhwa webtoon art style, vibrant cinematic lighting, highly detailed, no text"
+    )
+    encoded = urllib.parse.quote(full_prompt)
+    urls = [
+        f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&seed={seed}&model=flux&nologo=true",
+        f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&seed={seed + 7}&model=turbo&nologo=true",
+        f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&seed={seed + 19}&nologo=true",
+    ]
+    for url in urls:
+        try:
+            r = requests.get(url, timeout=35)
+            if r.status_code == 200 and len(r.content) > 12000:
+                img = Image.open(io.BytesIO(r.content)).convert("RGB")
+                img = img.resize((1280, 720), Image.Resampling.BILINEAR)
+                img.save(out_path, quality=86)
+                return True
+        except Exception:
+            time.sleep(1)
 
     img = Image.new("RGB", (1280, 720), (14, 18, 32))
     draw = ImageDraw.Draw(img)
@@ -375,6 +395,45 @@ def download_anime_image(prompt_text, out_path, seed):
         draw.line([(0, i), (1280, i)], fill=(shade, shade + 6, shade + 24), width=12)
     img.save(out_path)
     return False
+
+
+def make_episode_thumbnail(base_img_path, series_title, season, part, out_thumb):
+    try:
+        img = Image.open(base_img_path).convert("RGBA").resize((1280, 720), Image.Resampling.LANCZOS)
+    except Exception:
+        img = Image.new("RGBA", (1280, 720), (20, 26, 52, 255))
+
+    overlay = Image.new("RGBA", (1280, 720), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    draw.rectangle([0, 440, 1280, 720], fill=(8, 10, 20, 195))
+    draw.rounded_rectangle([40, 36, 430, 100], radius=18, fill=(220, 38, 38, 235))
+    draw.rounded_rectangle([40, 465, 370, 520], radius=14, fill=(255, 200, 40, 240))
+
+    font_path = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
+    try:
+        tag_font = ImageFont.truetype(font_path, 34)
+        ep_font = ImageFont.truetype(font_path, 30)
+        title_font = ImageFont.truetype(font_path, 62)
+    except Exception:
+        tag_font = ep_font = title_font = ImageFont.load_default()
+
+    draw.text((235, 68), "REALM OF LEGENDS", fill="#FFFFFF", font=tag_font, anchor="mm")
+    draw.text((205, 492), f"SEASON {season} • PART {part}", fill="#111111", font=ep_font, anchor="mm")
+
+    clean_title = series_title.upper()[:30]
+    draw.text(
+        (45, 595),
+        clean_title,
+        fill="#FFFFFF",
+        font=title_font,
+        anchor="lm",
+        stroke_width=4,
+        stroke_fill="#000000",
+    )
+
+    combined = Image.alpha_composite(img, overlay).convert("RGB")
+    combined.save(out_thumb, format="JPEG", quality=90)
+    return out_thumb
 
 
 def make_fast_scene_clip(img_path, duration, shift_left=True):
@@ -452,7 +511,7 @@ def make_channel_watermark():
     return np.array(img)
 
 
-def upload_public_video(youtube, video_path, srt_path, title, description, tags):
+def upload_public_video(youtube, video_path, srt_path, thumb_path, title, description, tags):
     safe_title = sanitize_yt_text(title, 95, fallback="Realm of Legends - Full Fantasy Anime Saga")
     safe_desc = sanitize_yt_text(
         description,
@@ -483,6 +542,16 @@ def upload_public_video(youtube, video_path, srt_path, title, description, tags)
     vid_id = response.get("id")
     print("Uploaded & Published Public Video! Video ID:", vid_id)
 
+    if vid_id and os.path.exists(thumb_path):
+        try:
+            youtube.thumbnails().set(
+                videoId=vid_id,
+                media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg"),
+            ).execute()
+            print("Custom Thumbnail uploaded successfully!")
+        except Exception as e:
+            print("Thumbnail upload note:", e)
+
     if vid_id and os.path.exists(srt_path):
         try:
             cap_body = {
@@ -509,6 +578,7 @@ def run_slot(youtube, slot_key, state):
 
     story = generate_long_episode_script(slot_key, slot_cfg, slot_state)
     series_title = story.get("series_title") or slot_state["series_title"] or "Realm Legends"
+    hero_appearance = story.get("hero_appearance") or slot_state.get("hero_appearance") or slot_cfg["default_hero"]
     ep_title = story.get("episode_title") or f"{series_title} - Part {slot_state['part']}"
     eng_desc = story.get("description", "")
     scenes = story.get("scenes", [])
@@ -525,6 +595,7 @@ def run_slot(youtube, slot_key, state):
     srt_entries = []
     srt_idx = 1
     cur_time = 0.0
+    first_valid_img = None
 
     for idx, sc in enumerate(scenes):
         narration = (sc.get("narration") or "").replace("*", "").strip()
@@ -535,7 +606,9 @@ def run_slot(youtube, slot_key, state):
         aud_file = f"{slot_key}_aud_{idx}.mp3"
         img_file = f"{slot_key}_img_{idx}.jpg"
         asyncio.run(generate_scene_audio(narration, slot_cfg["voice"], aud_file))
-        download_anime_image(img_prompt, img_file, seed=random.randint(1000, 999999))
+        ok = download_anime_image(img_prompt, hero_appearance, img_file, seed=random.randint(1000, 999999))
+        if ok and first_valid_img is None:
+            first_valid_img = img_file
 
         ac = AudioFileClip(aud_file)
         dur = ac.duration + 0.35
@@ -590,8 +663,14 @@ def run_slot(youtube, slot_key, state):
 
     out_mp4 = f"{slot_key}_episode.mp4"
     out_srt = f"{slot_key}_episode.srt"
+    out_thumb = f"{slot_key}_thumb.jpg"
     with open(out_srt, "w", encoding="utf-8") as sf:
         sf.write("\n".join(srt_entries))
+
+    season = slot_state["season"]
+    part = slot_state["part"]
+    thumb_base = first_valid_img or f"{slot_key}_img_0.jpg"
+    make_episode_thumbnail(thumb_base, series_title, season, part, out_thumb)
 
     final_video.write_videofile(
         out_mp4,
@@ -602,8 +681,6 @@ def run_slot(youtube, slot_key, state):
         threads=4,
     )
 
-    season = slot_state["season"]
-    part = slot_state["part"]
     yt_title = f"{ep_title} | {series_title} S{season} Ep{part} | Full Fantasy Anime Saga"
     if not eng_desc:
         eng_desc = (
@@ -629,9 +706,10 @@ def run_slot(youtube, slot_key, state):
         series_title,
     ]
 
-    upload_public_video(youtube, out_mp4, out_srt, yt_title, yt_desc, yt_tags)
+    upload_public_video(youtube, out_mp4, out_srt, out_thumb, yt_title, yt_desc, yt_tags)
 
     slot_state["series_title"] = series_title
+    slot_state["hero_appearance"] = hero_appearance
     slot_state["last_summary"] = story.get("recap_summary", slot_state["last_summary"])
     if part >= 5:
         slot_state["season"] = season + 1
@@ -639,6 +717,7 @@ def run_slot(youtube, slot_key, state):
         if series_title not in slot_state["used_titles"]:
             slot_state["used_titles"].append(series_title)
         slot_state["series_title"] = ""
+        slot_state["hero_appearance"] = ""
     else:
         slot_state["part"] = part + 1
 
