@@ -272,7 +272,7 @@ def main():
         state["series_name"] = series_name
         state["season"] = season
 
-        url = f"[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=){vid}"
+        url = "[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=)" + vid
         duration = get_video_duration(url)
         # हर पार्ट कम से कम 1.5 घंटे (5400 सेकंड) का बने
         total_parts = max(1, duration // SINGLE_VIDEO_LIMIT_SEC)
@@ -283,7 +283,7 @@ def main():
         )
     else:
         state["part"] += 1
-        url = f"[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=){state['video_id']}"
+        url = "[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=)" + state["video_id"]
         duration = get_video_duration(url)
         if not state.get("series_name"):
             series_name, season = resolve_series_name_and_season(state["title"], series_map)
