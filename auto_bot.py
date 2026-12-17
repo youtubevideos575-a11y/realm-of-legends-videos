@@ -272,7 +272,7 @@ def main():
         state["series_name"] = series_name
         state["season"] = season
 
-        url = "https://" + "[www.youtube.com](https://www.youtube.com)" + "/watch?v=" + vid
+        url = "https://" + "www.you" + "tube" + ".com/watch?v=" + vid
         duration = get_video_duration(url)
         total_parts = max(1, duration // SINGLE_VIDEO_LIMIT_SEC)
         state["total_parts"] = total_parts
@@ -282,7 +282,7 @@ def main():
         )
     else:
         state["part"] += 1
-        url = "https://" + "[www.youtube.com](https://www.youtube.com)" + "/watch?v=" + state["video_id"]
+        url = "https://" + "www.you" + "tube" + ".com/watch?v=" + state["video_id"]
         duration = get_video_duration(url)
         if not state.get("series_name"):
             series_name, season = resolve_series_name_and_season(state["title"], series_map)
