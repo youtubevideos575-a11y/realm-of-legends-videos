@@ -272,9 +272,8 @@ def main():
         state["series_name"] = series_name
         state["season"] = season
 
-        url = "[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=)" + vid
+        url = "https://" + "[www.youtube.com](https://www.youtube.com)" + "/watch?v=" + vid
         duration = get_video_duration(url)
-        # हर पार्ट कम से कम 1.5 घंटे (5400 सेकंड) का बने
         total_parts = max(1, duration // SINGLE_VIDEO_LIMIT_SEC)
         state["total_parts"] = total_parts
         print(
@@ -283,54 +282,7 @@ def main():
         )
     else:
         state["part"] += 1
-        url = "[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=)" + state["video_id"]
+        url = "https://" + "[www.youtube.com](https://www.youtube.com)" + "/watch?v=" + state["video_id"]
         duration = get_video_duration(url)
         if not state.get("series_name"):
-            series_name, season = resolve_series_name_and_season(state["title"], series_map)
-            state["series_name"] = series_name
-            state["season"] = season
-        print(
-            f"Continuing CC Video: {state['series_name']} | Season {state['season']} - "
-            f"Part {state['part']}/{state['total_parts']}"
-        )
-
-    raw_video = "raw_part.mp4"
-    dub_audio = "dub_part.mp3"
-    final_video = "final_part.mp4"
-
-    series_label = state["series_name"]
-    season_num = state.get("season", 1)
-    total_parts = state["total_parts"]
-
-    if total_parts == 1:
-        download_video(url, raw_video)
-        upload_title = f"{series_label} | Season {season_num} (Full English Dub)"
-        upload_desc = (
-            f"Realm of Legends presents {series_label} - Season {season_num} (Full Video, English Dub).\n"
-            f"Source licensed under Creative Commons."
-        )
-    else:
-        seg_len = duration // total_parts
-        start_sec = (state["part"] - 1) * seg_len
-        end_sec = duration if state["part"] == total_parts else state["part"] * seg_len
-        download_video(url, raw_video, start_sec, end_sec)
-        upload_title = f"{series_label} | Season {season_num} Part {state['part']} (English Dub)"
-        upload_desc = (
-            f"Realm of Legends presents {series_label} - Season {season_num} Part {state['part']} (English Dub).\n"
-            f"Source licensed under Creative Commons."
-        )
-
-    chunk_files = extract_original_audio_chunks(raw_video)
-    english_text = translate_audio_chunks_to_english(chunk_files)
-    asyncio.run(text_to_speech(english_text, dub_audio))
-    merge_video_audio(raw_video, dub_audio, final_video)
-    upload_video(youtube, final_video, upload_title, upload_desc)
-
-    if state["part"] >= total_parts:
-        state.setdefault("done_ids", []).append(state["video_id"])
-        series_map[series_label] = season_num
-    save_progress(progress)
-
-
-if __name__ == "__main__":
-    main()
+            series_name,
