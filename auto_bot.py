@@ -93,11 +93,15 @@ def find_cc_video(youtube, query, done_ids):
     return None, None
 
 
-def get_video_duration(url):
-    cmd = ["yt-dlp"]
+def get_yt_dlp_base_cmd():
+    cmd = ["yt-dlp", "--js-runtimes", "node", "--extractor-args", "youtube:player_client=android,web"]
     if os.path.exists(COOKIES_FILE):
         cmd += ["--cookies", COOKIES_FILE]
-    cmd += ["--get-duration", url]
+    return cmd
+
+
+def get_video_duration(url):
+    cmd = get_yt_dlp_base_cmd() + ["--get-duration", url]
     out = subprocess.check_output(cmd, text=True).strip()
     parts = [int(p) for p in out.split(":")]
     if len(parts) == 3:
@@ -108,10 +112,7 @@ def get_video_duration(url):
 
 
 def download_video(url, out_path, start_sec=None, end_sec=None):
-    cmd = ["yt-dlp"]
-    if os.path.exists(COOKIES_FILE):
-        cmd += ["--cookies", COOKIES_FILE]
-    cmd += [
+    cmd = get_yt_dlp_base_cmd() + [
         "-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
         "-o", out_path,
     ]
