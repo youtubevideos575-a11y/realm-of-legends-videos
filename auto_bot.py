@@ -1,6 +1,7 @@
 
 import time
 import os
+import re
 import json
 import urllib.request
 import urllib.parse
@@ -79,7 +80,6 @@ def get_youtube_client():
 
 
 def find_dailymotion_video(query, done_ids):
-    import re
     params = urllib.parse.urlencode({
         "search": query,
         "fields": "id,title,duration,url",
@@ -93,14 +93,14 @@ def find_dailymotion_video(query, done_ids):
         data = json.loads(resp.read().decode("utf-8"))
 
     must_have = [
-        "donghua", "cultivation", "cultivator", "martial", "sect",
-        "immortal", "murim", "qi ", "alchemy", "demon", "sword",
-        "dragon", "heavenly", "supreme", "emperor", "overpowered",
-        "reincarnat", "dungeon", "system", "level"
+        "donghua", "cultivation", "cultivator", "sect",
+        "immortal", "murim", "qi ", "alchemy", "heavenly",
+        "supreme", "emperor", "overpowered", "reincarnat", "dungeon"
     ]
     bad_words = [
         "manhwa", "manhua", "manga", "recap", "recapped", "comic",
         "webtoon", "panel", "explained", "summary", "slideshow",
+        "documentary", "shaolin", "kung fu", "bruce lee", "live action",
         "ceo", "billionaire", "pregnant", "romance", "romantic",
         "kiss", "school", "slice of life", "wedding", "baby"
     ]
@@ -116,6 +116,9 @@ def find_dailymotion_video(query, done_ids):
         if vid in done_ids:
             continue
         if any(bad in title_lower for bad in bad_words):
+            continue
+        # सिर्फ़ तभी उठाएगा जब टाइटल में donghua / anime / animation लिखा हो
+        if not any(tag in title_lower for tag in ["donghua", "anime", "animation"]):
             continue
         if sequel_pattern.search(title_lower):
             continue  # Part 2/3/E-3 सीधे छोड़ देगा
@@ -196,6 +199,27 @@ def resolve_series_name_and_season(raw_title, series_map):
         return raw_title[:60], 1
 
 
+def remove_repetition_loop(text):
+    # अगर Gemini किसी एक लाइन या शब्द को बार-बार दोहरा दे तो उसे रोकता है
+    sentences = re.split(r'(?<=[.!?])\s+', text.strip())
+    cleaned = []
+    repeat_count = 0
+    last_norm = ""
+    for s in sentences:
+        norm = re.sub(r'\W+', '', s.lower())
+        if not norm:
+            continue
+        if norm == last_norm:
+            repeat_count += 1
+            if repeat_count >= 1:
+                continue
+        else:
+            repeat_count = 0
+            last_norm = norm
+        cleaned.append(s.strip())
+    return " ".join(cleaned)
+
+
 def translate_audio_chunks_to_english(chunk_files):
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
@@ -209,7 +233,8 @@ def translate_audio_chunks_to_english(chunk_files):
         prompt = (
             "Listen carefully to this audio and directly translate everything spoken into natural, clear English. "
             "Keep the exact meaning, flow, and pacing of the original speaker. "
-            "Do NOT invent a new story or add extra commentary. "
+            "Do NOT repeat the same sentence or phrase in a loop. "
+            "Do NOT invent a new story or add extra commentary or jokes. "
             "Output ONLY the spoken English translation text with no timestamps, speaker labels, or markdown."
         )
         for attempt in range(5):
@@ -219,7 +244,9 @@ def translate_audio_chunks_to_english(chunk_files):
                     contents=[audio_file, prompt],
                 )
                 if resp.text:
-                    full_translation.append(resp.text.strip())
+                    clean_chunk = remove_repetition_loop(resp.text.strip())
+                    if clean_chunk:
+                        full_translation.append(clean_chunk)
                 break
             except Exception as e:
                 if "503" in str(e) or "UNAVAILABLE" in str(e):
@@ -235,9 +262,37 @@ def translate_audio_chunks_to_english(chunk_files):
     return " ".join(full_translation)
 
 
+def split_text_into_safe_chunks(text, max_chars=1200):
+    # पूरे वाक्य पर ही तोड़ेगा ताकि कोई शब्द बीच से न कटे
+    sentences = re.split(r'(?<=[.!?])\s+', text.strip())
+    chunks = []
+    current = ""
+    for s in sentences:
+        if len(current) + len(s) + 1 <= max_chars:
+            current = f"{current} {s}".strip()
+        else:
+            if current:
+                chunks.append(current)
+            if len(s) > max_chars:
+                words = s.split()
+                temp = ""
+                for w in words:
+                    if len(temp) + len(w) + 1 <= max_chars:
+                        temp = f"{temp} {w}".strip()
+                    else:
+                        if temp:
+                            chunks.append(temp)
+                        temp = w
+                current = temp
+            else:
+                current = s
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 async def text_to_speech(text, out_audio):
-    max_chars = 1200  # छोटे टुकड़े ताकि edge_tts फेल न हो
-    parts = [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
+    parts = split_text_into_safe_chunks(text, max_chars=1200)
     part_files = []
     for i, part in enumerate(parts):
         clean_part = part.replace("*", "").replace("#", "").strip()
