@@ -1,6 +1,8 @@
+
 import os
 import json
-import re
+import urllib.request
+import urllib.parse
 import subprocess
 import datetime
 import asyncio
@@ -13,22 +15,21 @@ from googleapiclient.http import MediaFileUpload
 
 # --- CONFIGURATION ---
 PROGRESS_FILE = "progress.json"
-COOKIES_FILE = "cookies.txt"
-SINGLE_VIDEO_LIMIT_SEC = 5400  # 1.5 hours (90 minutes) minimum per part
+SINGLE_VIDEO_LIMIT_SEC = 5400  # 1.5 hours (90 minutes) per part
 CHUNK_DURATION_SEC = 600       # 10-minute audio chunks for safe Gemini translation
 
 SLOTS = {
     "morning": {
-        "label": "Martial Arts / Murim CC Dub",
-        "query": "manhwa recap creative commons",
+        "label": "Martial Arts / Murim Dub",
+        "query": "manhwa recap",
     },
     "afternoon": {
-        "label": "System / Dungeon CC Dub",
-        "query": "anime recap explained creative commons",
+        "label": "System / Dungeon Dub",
+        "query": "anime recap",
     },
     "evening": {
-        "label": "Cultivation / Fantasy CC Dub",
-        "query": "cultivation manhua recap creative commons",
+        "label": "Cultivation / Fantasy Dub",
+        "query": "cultivation manhua recap",
     },
 }
 
@@ -56,9 +57,9 @@ def load_progress():
                 data["series_map"] = {}
             return data
     return {
-        "morning": {"video_id": None, "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
-        "afternoon": {"video_id": None, "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
-        "evening": {"video_id": None, "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
+        "morning": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
+        "afternoon": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
+        "evening": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
         "series_map": {},
     }
 
@@ -76,64 +77,36 @@ def get_youtube_client():
     return build("youtube", "v3", credentials=creds)
 
 
-def find_cc_video(youtube, query, done_ids):
-    res = youtube.search().list(
-        q=query,
-        part="snippet",
-        type="video",
-        videoLicense="creativeCommon",
-        videoDuration="long",
-        maxResults=15,
-    ).execute()
-    for item in res.get("items", []):
-        vid = item["id"]["videoId"]
+def find_dailymotion_video(query, done_ids):
+    params = urllib.parse.urlencode({
+        "search": query,
+        "fields": "id,title,duration,url",
+        "limit": 20,
+        "longer_than": 10,  # at least 10 minutes
+        "sort": "relevance",
+    })
+    api_url = f"https://api.dailymotion.com/videos?{params}"
+    req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    for item in data.get("list", []):
+        vid = item["id"]
         if vid not in done_ids:
-            return vid, item["snippet"]["title"]
-    return None, None
-
-
-def get_video_duration_api(youtube, video_id):
-    res = youtube.videos().list(part="contentDetails", id=video_id).execute()
-    items = res.get("items", [])
-    if not items:
-        return 3600
-    iso_dur = items[0]["contentDetails"]["duration"]
-    match = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso_dur)
-    if not match:
-        return 3600
-    hours = int(match.group(1) or 0)
-    minutes = int(match.group(2) or 0)
-    seconds = int(match.group(3) or 0)
-    return hours * 3600 + minutes * 60 + seconds
+            return vid, item["title"], int(item.get("duration", 1800)), item["url"]
+    return None, None, 0, None
 
 
 def download_video(url, out_path, start_sec=None, end_sec=None):
-    base_attempts = [
-        ["yt-dlp", "--extractor-args", "youtube:player_client=tv,web", "--js-runtimes", "node", "--remote-components", "ejs:github"],
-        ["yt-dlp", "--extractor-args", "youtube:player_client=mweb", "--js-runtimes", "node", "--remote-components", "ejs:github"],
-        ["yt-dlp", "--extractor-args", "youtube:player_client=android,ios"],
+    cmd = [
+        "yt-dlp",
+        "-f", "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720]/best",
+        "-o", out_path,
     ]
-    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
-        base_attempts.insert(0, ["yt-dlp", "--cookies", COOKIES_FILE, "--js-runtimes", "node", "--remote-components", "ejs:github"])
-
-    last_err = None
-    for base_cmd in base_attempts:
-        cmd = base_cmd + [
-            "-f", "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720]/best",
-            "--ignore-errors",
-            "-o", out_path,
-        ]
-        if start_sec is not None and end_sec is not None:
-            cmd += ["--download-sections", f"*{start_sec}-{end_sec}", "--force-keyframes-at-cuts"]
-        cmd.append(url)
-        try:
-            subprocess.run(cmd, check=True)
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-                return
-        except Exception as e:
-            last_err = e
-            continue
-    raise RuntimeError(f"All yt-dlp download methods failed: {last_err}")
+    if start_sec is not None and end_sec is not None:
+        cmd += ["--download-sections", f"*{start_sec}-{end_sec}", "--force-keyframes-at-cuts"]
+    cmd.append(url)
+    subprocess.run(cmd, check=True)
 
 
 def extract_original_audio_chunks(video_in, chunk_prefix="chunk"):
@@ -275,36 +248,36 @@ def main():
     state = progress[slot]
     total_parts_prev = state.get("total_parts", 1)
 
-    if not state.get("video_id") or state.get("part", 0) >= total_parts_prev:
-        vid, title = find_cc_video(youtube, SLOTS[slot]["query"], state.get("done_ids", []))
+    if not state.get("video_id") or not state.get("url") or state.get("part", 0) >= total_parts_prev:
+        vid, title, duration, url = find_dailymotion_video(SLOTS[slot]["query"], state.get("done_ids", []))
         if not vid:
-            raise RuntimeError(f"No new Creative Commons video found for query: {SLOTS[slot]['query']}")
+            raise RuntimeError(f"No new Dailymotion video found for query: {SLOTS[slot]['query']}")
         state["video_id"] = vid
+        state["url"] = url
         state["title"] = title
+        state["duration"] = duration
         state["part"] = 1
 
         series_name, season = resolve_series_name_and_season(title, series_map)
         state["series_name"] = series_name
         state["season"] = season
 
-        url = "https://" + "www.you" + "tube" + ".com/watch?v=" + vid
-        duration = get_video_duration_api(youtube, vid)
         total_parts = max(1, duration // SINGLE_VIDEO_LIMIT_SEC)
         state["total_parts"] = total_parts
         print(
-            f"Selected CC Video ({duration // 60} min): {series_name} | Season {season} — "
-            f"Splitting into {total_parts} part(s) (min 90 min each)."
+            f"Selected Dailymotion Video ({duration // 60} min): {series_name} | Season {season} — "
+            f"URL: {url} — Splitting into {total_parts} part(s)."
         )
     else:
         state["part"] += 1
-        url = "https://" + "www.you" + "tube" + ".com/watch?v=" + state["video_id"]
-        duration = get_video_duration_api(youtube, state["video_id"])
+        url = state["url"]
+        duration = state.get("duration", 1800)
         if not state.get("series_name"):
             series_name, season = resolve_series_name_and_season(state["title"], series_map)
             state["series_name"] = series_name
             state["season"] = season
         print(
-            f"Continuing CC Video: {state['series_name']} | Season {state['season']} - "
+            f"Continuing Dailymotion Video: {state['series_name']} | Season {state['season']} - "
             f"Part {state['part']}/{state['total_parts']}"
         )
 
@@ -320,8 +293,7 @@ def main():
         download_video(url, raw_video)
         upload_title = f"{series_label} | Season {season_num} (Full English Dub)"
         upload_desc = (
-            f"Realm of Legends presents {series_label} - Season {season_num} (Full Video, English Dub).\n"
-            f"Source licensed under Creative Commons."
+            f"Realm of Legends presents {series_label} - Season {season_num} (Full Video, English Dub)."
         )
     else:
         seg_len = duration // total_parts
@@ -330,8 +302,7 @@ def main():
         download_video(url, raw_video, start_sec, end_sec)
         upload_title = f"{series_label} | Season {season_num} Part {state['part']} (English Dub)"
         upload_desc = (
-            f"Realm of Legends presents {series_label} - Season {season_num} Part {state['part']} (English Dub).\n"
-            f"Source licensed under Creative Commons."
+            f"Realm of Legends presents {series_label} - Season {season_num} Part {state['part']} (English Dub)."
         )
 
     chunk_files = extract_original_audio_chunks(raw_video)
