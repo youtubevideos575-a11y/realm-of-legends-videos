@@ -1,3 +1,4 @@
+
 import time
 import os
 import json
@@ -208,16 +209,32 @@ def translate_audio_chunks_to_english(chunk_files):
 
 
 async def text_to_speech(text, out_audio):
-    max_chars = 3000
+    max_chars = 1200  # छोटे टुकड़े ताकि edge_tts फेल न हो
     parts = [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
     part_files = []
     for i, part in enumerate(parts):
-        if not part.strip():
+        clean_part = part.replace("*", "").replace("#", "").strip()
+        if not clean_part:
             continue
         p_file = f"tts_part_{i:03d}.mp3"
-        communicate = edge_tts.Communicate(part, "en-US-ChristopherNeural")
-        await communicate.save(p_file)
-        part_files.append(p_file)
+        saved = False
+        for attempt in range(4):
+            try:
+                communicate = edge_tts.Communicate(clean_part, "en-US-ChristopherNeural")
+                await communicate.save(p_file)
+                if os.path.exists(p_file) and os.path.getsize(p_file) > 1000:
+                    saved = True
+                    break
+            except Exception as e:
+                print(f"TTS part {i+1}/{len(parts)} failed (attempt {attempt+1}/4): {e}")
+                await asyncio.sleep(5)
+        if saved:
+            part_files.append(p_file)
+        else:
+            print(f"Skipping empty/failed TTS part {i+1}/{len(parts)}")
+
+    if not part_files:
+        raise RuntimeError("No TTS audio parts were generated!")
 
     with open("tts_list.txt", "w", encoding="utf-8") as f:
         for pf in part_files:
@@ -273,7 +290,6 @@ def upload_video(youtube, file_path, title, description):
             print(f"Upload hiccup ({e}), retrying in 10s...")
             time.sleep(10)
     print(f"Uploaded successfully! Video ID: {res['id']}")
-
 
 
 def main():
@@ -362,4 +378,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
