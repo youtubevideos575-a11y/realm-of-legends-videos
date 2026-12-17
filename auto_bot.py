@@ -248,6 +248,7 @@ def merge_video_audio(video_in, audio_in, video_out):
 
 
 def upload_video(youtube, file_path, title, description):
+    youtube = get_youtube_client()  # ताज़ा कनेक्शन और टोकन के लिए
     body = {
         "snippet": {
             "title": title[:95],
@@ -260,10 +261,19 @@ def upload_video(youtube, file_path, title, description):
             "selfDeclaredMadeForKids": False,
         },
     }
-    media = MediaFileUpload(file_path, chunksize=-1, resumable=True)
+    media = MediaFileUpload(file_path, chunksize=5 * 1024 * 1024, resumable=True)
     req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    res = req.execute()
+    res = None
+    while res is None:
+        try:
+            status, res = req.next_chunk()
+            if status:
+                print(f"Uploading... {int(status.progress() * 100)}%")
+        except Exception as e:
+            print(f"Upload hiccup ({e}), retrying in 10s...")
+            time.sleep(10)
     print(f"Uploaded successfully! Video ID: {res['id']}")
+
 
 
 def main():
