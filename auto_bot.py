@@ -91,18 +91,20 @@ def find_dailymotion_video(query, done_ids):
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
-    # सिर्फ़ इन्हीं शब्दों वाले एक्शन/कल्टीवेशन/पावर वीडियो चुने जाएंगे
+    # सिर्फ़ इन्हीं पक्के एक्शन/कल्टीवेशन/डोंगुआ शब्दों वाले वीडियो चुने जाएंगे
     must_have = [
-        "manhwa", "manhua", "cultivation", "martial", "murim",
-        "system", "dungeon", "level", "immortal", "god", "king",
-        "demon", "sword", "reincarnat", "overpowered", "op ",
-        "sect", "dragon", "magic", "hunter", "donghua", "recap"
+        "cultivation", "donghua", "sect", "martial", "immortal",
+        "murim", "dungeon", "system", "demon", "sword",
+        "level", "god", "king", "reincarnat", "overpowered",
+        "op ", "dragon", "magic", "hunter"
     ]
-    # रोमांस, गर्ल, ड्रामा जैसे शब्द दिखते ही वीडियो छोड़ देगा
+    # रोमांस, गर्लफ्रेंड/बॉयफ्रेंड, CEO और ड्रामा वाले शब्द दिखते ही वीडियो छोड़ देगा
     bad_words = [
-        "girl", "geek", "romance", "romantic", "love", "married",
-        "wife", "husband", "ceo", "kiss", "comedy", "school",
-        "slice of life", "drama", "crush", "date", "wedding", "baby"
+        "girl", "geek", "boyfriend", "girlfriend", "sells", "her",
+        "his", "boss", "ceo", "billionaire", "marry", "pregnant",
+        "cheat", "romance", "romantic", "love", "married", "wife",
+        "husband", "kiss", "comedy", "school", "slice of life",
+        "drama", "crush", "date", "wedding", "baby"
     ]
 
     for item in data.get("list", []):
@@ -116,6 +118,8 @@ def find_dailymotion_video(query, done_ids):
             return vid, item["title"], int(item.get("duration", 1800)), item["url"]
 
     return None, None, 0, None
+
+
 
 
 
