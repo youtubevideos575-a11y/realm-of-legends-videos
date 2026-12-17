@@ -1,4 +1,4 @@
-
+import time
 import os
 import json
 import urllib.request
@@ -184,12 +184,21 @@ def translate_audio_chunks_to_english(chunk_files):
             "Do NOT invent a new story or add extra commentary. "
             "Output ONLY the spoken English translation text with no timestamps, speaker labels, or markdown."
         )
-        resp = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=[audio_file, prompt],
-        )
-        if resp.text:
-            full_translation.append(resp.text.strip())
+        for attempt in range(5):
+            try:
+                resp = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=[audio_file, prompt],
+                )
+                if resp.text:
+                    full_translation.append(resp.text.strip())
+                break
+            except Exception as e:
+                if "503" in str(e) or "UNAVAILABLE" in str(e):
+                    print(f"Server busy (503). Waiting 25s before retry ({attempt + 1}/5)...")
+                    time.sleep(25)
+                else:
+                    raise e
         try:
             client.files.delete(name=audio_file.name)
         except Exception:
@@ -221,7 +230,6 @@ async def text_to_speech(text, out_audio):
     for pf in part_files:
         if os.path.exists(pf):
             os.remove(pf)
-
 
 
 def merge_video_audio(video_in, audio_in, video_out):
@@ -344,3 +352,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
