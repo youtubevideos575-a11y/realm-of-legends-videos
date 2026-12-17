@@ -3,15 +3,16 @@ name: Realm of Legends Auto Dubber
 
 on:
   schedule:
-    # 1=Mon, 2=Tue, 3=Wed, 5=Fri, 6=Sat (5 days a week, 3 videos/day)
-    # 02:30 UTC = 8:00 AM IST | 07:30 UTC = 1:00 PM IST | 13:30 UTC = 7:00 PM IST
+    # IST 08:00 AM = UTC 02:30 AM (Mon, Tue, Wed, Fri, Sat)
     - cron: '30 2 * * 1,2,3,5,6'
+    # IST 01:00 PM = UTC 07:30 AM (Mon, Tue, Wed, Fri, Sat)
     - cron: '30 7 * * 1,2,3,5,6'
+    # IST 07:00 PM = UTC 01:30 PM (Mon, Tue, Wed, Fri, Sat)
     - cron: '30 13 * * 1,2,3,5,6'
   workflow_dispatch:
     inputs:
       slot:
-        description: 'Run slot (AUTO / ALL / morning / afternoon / evening)'
+        description: 'Slot to run (AUTO, morning, afternoon, evening)'
         required: true
         default: 'AUTO'
 
@@ -22,26 +23,37 @@ jobs:
   dub-and-publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
       - name: Install dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y fonts-noto-core ffmpeg
-          pip install --upgrade yt-dlp edge-tts youtube-transcript-api
-          pip install pillow numpy requests google-api-python-client google-auth-oauthlib
+          pip install --upgrade pip
+          pip install yt-dlp google-genai edge-tts google-api-python-client google-auth-oauthlib google-auth-httplib2
+
       - name: Download, Sync-Dub & Publish Video
         env:
-          TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          RUN_MODE: ${{ github.event.inputs.slot || 'AUTO' }}
-        run: python auto_bot.py
+          TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+          TARGET_SLOT: ${{ github.event.inputs.slot || 'AUTO' }}
+        run: |
+          echo "$YOUTUBE_COOKIES" > cookies.txt
+          python auto_bot.py
+          rm -f cookies.txt
+
       - name: Save story progress
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout -- .github/workflows/legends.yml || true
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
           git add progress.json
           git commit -m "Update Realm of Legends dubbing progress" || exit 0
           git push
