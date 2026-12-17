@@ -94,11 +94,13 @@ def find_cc_video(youtube, query, done_ids):
 
 
 def get_yt_dlp_base_cmd():
-    cmd = ["yt-dlp", "--js-runtimes", "node"]
+    cmd = [
+        "yt-dlp",
+        "--js-runtimes", "node",
+        "--remote-components", "ejs:github",
+    ]
     if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
         cmd += ["--cookies", COOKIES_FILE]
-    else:
-        cmd += ["--extractor-args", "youtube:player_client=android,web"]
     return cmd
 
 
