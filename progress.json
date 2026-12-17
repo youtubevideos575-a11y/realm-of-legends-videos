@@ -1,9 +1,9 @@
 {
   "morning": {
-    "video_id": "x3m91gg",
-    "url": "https://www.dailymotion.com/video/x3m91gg",
-    "title": "Martial Arts Documentary",
-    "series_name": "Martial Arts Documentary",
+    "video_id": "x8a0h4s",
+    "url": "https://www.dailymotion.com/video/x8a0h4s",
+    "title": "Star Martial God Technique Episode 01 - 20 [ Anichin ] Donghua",
+    "series_name": "Star Martial God Technique",
     "season": 1,
     "part": 1,
     "total_parts": 1,
@@ -11,9 +11,10 @@
       "x9ukfze",
       "x9nbxhu",
       "xbt7wk6",
-      "x3m91gg"
+      "x3m91gg",
+      "x8a0h4s"
     ],
-    "duration": 2852
+    "duration": 3600
   },
   "afternoon": {
     "video_id": null,
@@ -39,6 +40,7 @@
     "The Girl and the Geek": 1,
     "Boyfriend Sells Her": 3,
     "Damn Reincarnation": 1,
-    "Martial Arts Documentary": 1
+    "Martial Arts Documentary": 1,
+    "Star Martial God Technique": 1
   }
 }
