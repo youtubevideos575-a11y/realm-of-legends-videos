@@ -79,11 +79,12 @@ def get_youtube_client():
 
 
 def find_dailymotion_video(query, done_ids):
+    import re
     params = urllib.parse.urlencode({
         "search": query,
         "fields": "id,title,duration,url",
-        "limit": 40,
-        "longer_than": 10,  # at least 10 minutes
+        "limit": 50,
+        "longer_than": 40,  # कम से कम 40 मिनट (ताकि 45 min का Part 1 न छूटे)
         "sort": "relevance",
     })
     api_url = f"https://api.dailymotion.com/videos?{params}"
@@ -91,14 +92,12 @@ def find_dailymotion_video(query, done_ids):
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
-    # सिर्फ़ इन्हीं पक्के एक्शन/कल्टीवेशन/डोंगुआ शब्दों वाले वीडियो चुने जाएंगे
     must_have = [
         "cultivation", "donghua", "sect", "martial", "immortal",
         "murim", "dungeon", "system", "demon", "sword",
         "level", "god", "king", "reincarnat", "overpowered",
         "op ", "dragon", "magic", "hunter"
     ]
-    # रोमांस, गर्लफ्रेंड/बॉयफ्रेंड, CEO और ड्रामा वाले शब्द दिखते ही वीडियो छोड़ देगा
     bad_words = [
         "girl", "geek", "boyfriend", "girlfriend", "sells", "her",
         "his", "boss", "ceo", "billionaire", "marry", "pregnant",
@@ -107,6 +106,11 @@ def find_dailymotion_video(query, done_ids):
         "drama", "crush", "date", "wedding", "baby"
     ]
 
+    # पार्ट 2, 3, E-2, E-3, Season 2, 3 को सीधे शुरू में उठाने से रोकेगा
+    sequel_pattern = re.compile(
+        r"\b(part|pt|ep|episode|e|season|s)\s*[-:]?\s*([2-9]|[1-9]\d+)\b"
+    )
+
     for item in data.get("list", []):
         vid = item["id"]
         title_lower = item.get("title", "").lower()
@@ -114,10 +118,14 @@ def find_dailymotion_video(query, done_ids):
             continue
         if any(bad in title_lower for bad in bad_words):
             continue
+        if sequel_pattern.search(title_lower):
+            continue  # Part 2/3/E-3 सीधे छोड़ देगा
         if any(good in title_lower for good in must_have):
             return vid, item["title"], int(item.get("duration", 1800)), item["url"]
 
     return None, None, 0, None
+
+
 
 
 
