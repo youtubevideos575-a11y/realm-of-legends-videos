@@ -199,8 +199,29 @@ def translate_audio_chunks_to_english(chunk_files):
 
 
 async def text_to_speech(text, out_audio):
-    communicate = edge_tts.Communicate(text, "en-US-ChristopherNeural")
-    await communicate.save(out_audio)
+    max_chars = 3000
+    parts = [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
+    part_files = []
+    for i, part in enumerate(parts):
+        if not part.strip():
+            continue
+        p_file = f"tts_part_{i:03d}.mp3"
+        communicate = edge_tts.Communicate(part, "en-US-ChristopherNeural")
+        await communicate.save(p_file)
+        part_files.append(p_file)
+
+    with open("tts_list.txt", "w", encoding="utf-8") as f:
+        for pf in part_files:
+            f.write(f"file '{pf}'\n")
+
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "tts_list.txt", "-c", "copy", out_audio],
+        check=True,
+    )
+    for pf in part_files:
+        if os.path.exists(pf):
+            os.remove(pf)
+
 
 
 def merge_video_audio(video_in, audio_in, video_out):
