@@ -1,17 +1,18 @@
 {
   "morning": {
-    "video_id": "x9nbxhu",
-    "url": "https://www.dailymotion.com/video/x9nbxhu",
-    "title": "Boyfriend Sells Her | Manhwa Recapped E-3",
-    "series_name": "Boyfriend Sells Her",
-    "season": 3,
+    "video_id": "xbt7wk6",
+    "url": "https://www.dailymotion.com/video/xbt7wk6",
+    "title": "Damn Reincarnation Manhwa recap - Manhwalabbs (360p, h264)",
+    "series_name": "Damn Reincarnation",
+    "season": 1,
     "part": 1,
     "total_parts": 1,
     "done_ids": [
       "x9ukfze",
-      "x9nbxhu"
+      "x9nbxhu",
+      "xbt7wk6"
     ],
-    "duration": 1178
+    "duration": 3103
   },
   "afternoon": {
     "video_id": null,
@@ -35,6 +36,7 @@
   },
   "series_map": {
     "The Girl and the Geek": 1,
-    "Boyfriend Sells Her": 3
+    "Boyfriend Sells Her": 3,
+    "Damn Reincarnation": 1
   }
 }
