@@ -152,7 +152,7 @@ def resolve_series_name_and_season(raw_title, series_map):
     )
     try:
         resp = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=prompt,
         )
         text = resp.text.strip()
@@ -185,7 +185,7 @@ def translate_audio_chunks_to_english(chunk_files):
             "Output ONLY the spoken English translation text with no timestamps, speaker labels, or markdown."
         )
         resp = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=[audio_file, prompt],
         )
         if resp.text:
