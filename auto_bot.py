@@ -21,16 +21,16 @@ CHUNK_DURATION_SEC = 600       # 10-minute audio chunks for safe Gemini translat
 
 SLOTS = {
     "morning": {
-        "label": "Martial Arts / Murim Dub",
-        "query": "manhwa recap",
+        "label": "Martial Arts / Cultivation Donghua",
+        "query": "donghua martial arts",
     },
     "afternoon": {
-        "label": "System / Dungeon Dub",
-        "query": "anime recap",
+        "label": "Action / Power Donghua",
+        "query": "chinese anime donghua",
     },
     "evening": {
-        "label": "Cultivation / Fantasy Dub",
-        "query": "cultivation manhua recap",
+        "label": "Cultivation / Fantasy Donghua",
+        "query": "donghua cultivation",
     },
 }
 
@@ -93,17 +93,16 @@ def find_dailymotion_video(query, done_ids):
         data = json.loads(resp.read().decode("utf-8"))
 
     must_have = [
-        "cultivation", "donghua", "sect", "martial", "immortal",
-        "murim", "dungeon", "system", "demon", "sword",
-        "level", "god", "king", "reincarnat", "overpowered",
-        "op ", "dragon", "magic", "hunter"
+        "donghua", "cultivation", "cultivator", "martial", "sect",
+        "immortal", "murim", "qi ", "alchemy", "demon", "sword",
+        "dragon", "heavenly", "supreme", "emperor", "overpowered",
+        "reincarnat", "dungeon", "system", "level"
     ]
     bad_words = [
-        "girl", "geek", "boyfriend", "girlfriend", "sells", "her",
-        "his", "boss", "ceo", "billionaire", "marry", "pregnant",
-        "cheat", "romance", "romantic", "love", "married", "wife",
-        "husband", "kiss", "comedy", "school", "slice of life",
-        "drama", "crush", "date", "wedding", "baby"
+        "manhwa", "manhua", "manga", "recap", "recapped", "comic",
+        "webtoon", "panel", "explained", "summary", "slideshow",
+        "ceo", "billionaire", "pregnant", "romance", "romantic",
+        "kiss", "school", "slice of life", "wedding", "baby"
     ]
 
     # पार्ट 2, 3, E-2, E-3, Season 2, 3 को सीधे शुरू में उठाने से रोकेगा
@@ -126,18 +125,10 @@ def find_dailymotion_video(query, done_ids):
     return None, None, 0, None
 
 
-
-
-
-
-
-
 def download_video(url, out_path, start_sec=None, end_sec=None):
     cmd = [
         "yt-dlp",
-                "--merge-output-format", "mp4",
-
-
+        "--merge-output-format", "mp4",
         "--ignore-errors",
         "--skip-unavailable-fragments",
         "-o", out_path,
@@ -177,7 +168,7 @@ def resolve_series_name_and_season(raw_title, series_map):
     client = genai.Client(api_key=api_key)
     existing_names = list(series_map.keys())
     prompt = (
-        f"You are organizing a YouTube channel for manga/manhwa/donghua recaps.\n"
+        f"You are organizing a YouTube channel for donghua and anime dubs.\n"
         f"Original video title: '{raw_title}'\n"
         f"Already used series names on this channel: {json.dumps(existing_names)}\n\n"
         f"Task:\n"
@@ -306,7 +297,7 @@ def upload_video(youtube, file_path, title, description):
         "snippet": {
             "title": title[:95],
             "description": description,
-            "tags": ["manhwa recap", "anime recap", "realm of legends", "dubbed"],
+            "tags": ["donghua", "chinese anime", "cultivation", "realm of legends", "dubbed"],
             "categoryId": "24",
         },
         "status": {
