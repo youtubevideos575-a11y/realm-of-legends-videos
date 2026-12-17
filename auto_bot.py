@@ -186,4 +186,99 @@ def translate_audio_chunks_to_english(chunk_files):
         )
         resp = client.models.generate_content(
             model="gemini-2.5-flash",
-            contents=
+            contents=[audio_file, prompt],
+        )
+        if resp.text:
+            full_translation.append(resp.text.strip())
+        try:
+            client.files.delete(name=audio_file.name)
+        except Exception:
+            pass
+
+    return " ".join(full_translation)
+
+
+async def text_to_speech(text, out_audio):
+    communicate = edge_tts.Communicate(text, "en-US-ChristopherNeural")
+    await communicate.save(out_audio)
+
+
+def merge_video_audio(video_in, audio_in, video_out):
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", video_in,
+        "-i", audio_in,
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-shortest",
+        video_out,
+    ]
+    subprocess.run(cmd, check=True)
+
+
+def upload_video(youtube, file_path, title, description):
+    body = {
+        "snippet": {
+            "title": title[:95],
+            "description": description,
+            "tags": ["manhwa recap", "anime recap", "realm of legends", "dubbed"],
+            "categoryId": "24",
+        },
+        "status": {
+            "privacyStatus": "public",
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    media = MediaFileUpload(file_path, chunksize=-1, resumable=True)
+    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    res = req.execute()
+    print(f"Uploaded successfully! Video ID: {res['id']}")
+
+
+def main():
+    youtube = get_youtube_client()
+    ch = youtube.channels().list(part="snippet", mine=True).execute()
+    ch_name = ch["items"][0]["snippet"]["title"]
+    print(f"Connected to YouTube Channel: '{ch_name}'")
+
+    slot = get_current_slot()
+    print(f"Selected slot: {slot}")
+    print(f"=== Running {slot.capitalize()} Slot ({SLOTS[slot]['label']}) ===")
+
+    progress = load_progress()
+    series_map = progress.setdefault("series_map", {})
+    state = progress[slot]
+    total_parts_prev = state.get("total_parts", 1)
+
+    if not state.get("video_id") or not state.get("url") or state.get("part", 0) >= total_parts_prev:
+        vid, title, duration, url = find_dailymotion_video(SLOTS[slot]["query"], state.get("done_ids", []))
+        if not vid:
+            raise RuntimeError(f"No new Dailymotion video found for query: {SLOTS[slot]['query']}")
+        state["video_id"] = vid
+        state["url"] = url
+        state["title"] = title
+        state["duration"] = duration
+        state["part"] = 1
+
+        series_name, season = resolve_series_name_and_season(title, series_map)
+        state["series_name"] = series_name
+        state["season"] = season
+
+        total_parts = max(1, duration // SINGLE_VIDEO_LIMIT_SEC)
+        state["total_parts"] = total_parts
+        print(
+            f"Selected Dailymotion Video ({duration // 60} min): {series_name} | Season {season} — "
+            f"URL: {url} — Splitting into {total_parts} part(s)."
+        )
+    else:
+        state["part"] += 1
+        url = state["url"]
+        duration = state.get("duration", 1800)
+        if not state.get("series_name"):
+            series_name, season = resolve_series_name_and_season(state["title"], series_map)
+            state["series_name"] = series_name
+            state["season"] = season
+        print(
+            f"Continuing Dailymotion Video
