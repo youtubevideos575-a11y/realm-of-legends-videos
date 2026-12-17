@@ -1,18 +1,19 @@
 {
   "morning": {
-    "video_id": "xbt7wk6",
-    "url": "https://www.dailymotion.com/video/xbt7wk6",
-    "title": "Damn Reincarnation Manhwa recap - Manhwalabbs (360p, h264)",
-    "series_name": "Damn Reincarnation",
+    "video_id": "x3m91gg",
+    "url": "https://www.dailymotion.com/video/x3m91gg",
+    "title": "Martial Arts Documentary",
+    "series_name": "Martial Arts Documentary",
     "season": 1,
     "part": 1,
     "total_parts": 1,
     "done_ids": [
       "x9ukfze",
       "x9nbxhu",
-      "xbt7wk6"
+      "xbt7wk6",
+      "x3m91gg"
     ],
-    "duration": 3103
+    "duration": 2852
   },
   "afternoon": {
     "video_id": null,
@@ -37,6 +38,7 @@
   "series_map": {
     "The Girl and the Geek": 1,
     "Boyfriend Sells Her": 3,
-    "Damn Reincarnation": 1
+    "Damn Reincarnation": 1,
+    "Martial Arts Documentary": 1
   }
 }
