@@ -3,17 +3,14 @@ name: Realm of Legends Auto Dubber
 
 on:
   schedule:
-    # IST 08:00 AM = UTC 02:30 AM (Mon, Tue, Wed, Fri, Sat)
-    - cron: '30 2 * * 1,2,3,5,6'
-    # IST 01:00 PM = UTC 07:30 AM (Mon, Tue, Wed, Fri, Sat)
-    - cron: '30 7 * * 1,2,3,5,6'
-    # IST 07:00 PM = UTC 01:30 PM (Mon, Tue, Wed, Fri, Sat)
-    - cron: '30 13 * * 1,2,3,5,6'
+    - cron: '30 2 * * *'   # Morning ~8:00 AM IST
+    - cron: '30 7 * * *'   # Afternoon ~1:00 PM IST
+    - cron: '30 13 * * *'  # Evening ~7:00 PM IST
   workflow_dispatch:
     inputs:
       slot:
         description: 'Slot to run (AUTO, morning, afternoon, evening)'
-        required: true
+        required: false
         default: 'AUTO'
 
 permissions:
@@ -31,13 +28,20 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Set up Node.js (for yt-dlp JS challenge)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
       - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
 
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install yt-dlp google-genai edge-tts google-api-python-client google-auth-oauthlib google-auth-httplib2
+          pip install -U "yt-dlp[default]" edge-tts google-genai google-api-python-client google-auth google-auth-oauthlib
 
       - name: Download, Sync-Dub & Publish Video
         env:
@@ -61,3 +65,4 @@ jobs:
           else
             echo "progress.json not created yet, skipping git push."
           fi
+concurrency:
