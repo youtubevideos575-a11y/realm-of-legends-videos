@@ -1,4 +1,223 @@
 
+import os
+import json
+import urllib.request
+import urllib.parse
+import subprocess
+import datetime
+import asyncio
+import glob
+import edge_tts
+from google import genai
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+
+# --- CONFIGURATION ---
+PROGRESS_FILE = "progress.json"
+SINGLE_VIDEO_LIMIT_SEC = 5400  # 1.5 hours (90 minutes) per part
+CHUNK_DURATION_SEC = 600       # 10-minute audio chunks for safe Gemini translation
+
+SLOTS = {
+    "morning": {
+        "label": "Martial Arts / Murim Dub",
+        "query": "manhwa recap",
+    },
+    "afternoon": {
+        "label": "System / Dungeon Dub",
+        "query": "anime recap",
+    },
+    "evening": {
+        "label": "Cultivation / Fantasy Dub",
+        "query": "cultivation manhua recap",
+    },
+}
+
+
+# --- HELPERS ---
+def get_current_slot():
+    target = os.environ.get("TARGET_SLOT", "AUTO").strip().lower()
+    if target in SLOTS:
+        return target
+    ist_now = datetime.datetime.utcnow() + datetime.timedelta(hours=5, minutes=30)
+    hour = ist_now.hour
+    if hour < 11:
+        return "morning"
+    elif hour < 16:
+        return "afternoon"
+    else:
+        return "evening"
+
+
+def load_progress():
+    if os.path.exists(PROGRESS_FILE):
+        with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if "series_map" not in data:
+                data["series_map"] = {}
+            return data
+    return {
+        "morning": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
+        "afternoon": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
+        "evening": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
+        "series_map": {},
+    }
+
+
+def save_progress(data):
+    with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def get_youtube_client():
+    token_json = os.environ.get("TOKEN_JSON_2")
+    if not token_json:
+        raise ValueError("TOKEN_JSON_2 secret is missing!")
+    creds = Credentials.from_authorized_user_info(json.loads(token_json))
+    return build("youtube", "v3", credentials=creds)
+
+
+def find_dailymotion_video(query, done_ids):
+    params = urllib.parse.urlencode({
+        "search": query,
+        "fields": "id,title,duration,url",
+        "limit": 20,
+        "longer_than": 10,  # at least 10 minutes
+        "sort": "relevance",
+    })
+    api_url = f"https://api.dailymotion.com/videos?{params}"
+    req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    for item in data.get("list", []):
+        vid = item["id"]
+        if vid not in done_ids:
+            return vid, item["title"], int(item.get("duration", 1800)), item["url"]
+    return None, None, 0, None
+
+
+def download_video(url, out_path, start_sec=None, end_sec=None):
+    cmd = [
+        "yt-dlp",
+        "-f", "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720]/best",
+        "--ignore-errors",
+        "--skip-unavailable-fragments",
+        "-o", out_path,
+    ]
+    if start_sec is not None and end_sec is not None:
+        cmd += ["--download-sections", f"*{start_sec}-{end_sec}", "--force-keyframes-at-cuts"]
+    cmd.append(url)
+    subprocess.run(cmd, check=False)
+    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+        raise RuntimeError(f"Download failed completely: {out_path} not created.")
+
+
+def extract_original_audio_chunks(video_in, chunk_prefix="chunk"):
+    for old_file in glob.glob(f"{chunk_prefix}_*.mp3"):
+        os.remove(old_file)
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", video_in,
+        "-vn",
+        "-acodec", "libmp3lame",
+        "-ar", "16000",
+        "-ac", "1",
+        "-b:a", "48k",
+        "-f", "segment",
+        "-segment_time", str(CHUNK_DURATION_SEC),
+        f"{chunk_prefix}_%03d.mp3",
+    ]
+    subprocess.run(cmd, check=True)
+    return sorted(glob.glob(f"{chunk_prefix}_*.mp3"))
+
+
+def resolve_series_name_and_season(raw_title, series_map):
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        return raw_title[:60], 1
+
+    client = genai.Client(api_key=api_key)
+    existing_names = list(series_map.keys())
+    prompt = (
+        f"You are organizing a YouTube channel for manga/manhwa/donghua recaps.\n"
+        f"Original video title: '{raw_title}'\n"
+        f"Already used series names on this channel: {json.dumps(existing_names)}\n\n"
+        f"Task:\n"
+        f"1. If this video is clearly another season or continuation of one of the existing series names above, "
+        f"reuse that EXACT same series name.\n"
+        f"2. Otherwise, create a clean, catchy English series name based on the story (max 6 words, NO 'Part', 'Season', 'Recap', or emojis).\n"
+        f"3. Identify the season number from the title if mentioned (e.g., Season 2 -> 2), else default to 1.\n\n"
+        f"Reply ONLY in valid JSON like: {{\"series_name\": \"...\", \"season\": 1}}"
+    )
+    try:
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        text = resp.text.strip()
+        if text.startswith("```"):
+            text = text.strip("`").replace("json", "", 1).strip()
+        parsed = json.loads(text)
+        name = parsed.get("series_name", raw_title[:60]).strip()
+        season = int(parsed.get("season", 1))
+        if name in series_map and season <= series_map[name]:
+            season = series_map[name] + 1
+        return name, season
+    except Exception:
+        return raw_title[:60], 1
+
+
+def translate_audio_chunks_to_english(chunk_files):
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY secret is missing!")
+    client = genai.Client(api_key=api_key)
+
+    full_translation = []
+    for idx, audio_path in enumerate(chunk_files, start=1):
+        print(f"Translating audio chunk {idx}/{len(chunk_files)}: {audio_path}")
+        audio_file = client.files.upload(file=audio_path)
+        prompt = (
+            "Listen carefully to this audio and directly translate everything spoken into natural, clear English. "
+            "Keep the exact meaning, flow, and pacing of the original speaker. "
+            "Do NOT invent a new story or add extra commentary. "
+            "Output ONLY the spoken English translation text with no timestamps, speaker labels, or markdown."
+        )
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[audio_file, prompt],
+        )
+        if resp.text:
+            full_translation.append(resp.text.strip())
+        try:
+            client.files.delete(name=audio_file.name)
+        except Exception:
+            pass
+
+    return " ".join(full_translation)
+
+
+async def text_to_speech(text, out_audio):
+    communicate = edge_tts.Communicate(text, "en-US-ChristopherNeural")
+    await communicate.save(out_audio)
+
+
+def merge_video_audio(video_in, audio_in, video_out):
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", video_in,
+        "-i", audio_in,
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-shortest",
+        video_out,
+    ]
+    subprocess.run(cmd, check=True)
+
+
 def upload_video(youtube, file_path, title, description):
     body = {
         "snippet": {
