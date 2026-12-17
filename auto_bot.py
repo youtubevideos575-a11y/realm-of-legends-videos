@@ -82,7 +82,7 @@ def find_dailymotion_video(query, done_ids):
     params = urllib.parse.urlencode({
         "search": query,
         "fields": "id,title,duration,url",
-        "limit": 20,
+        "limit": 40,
         "longer_than": 10,  # at least 10 minutes
         "sort": "relevance",
     })
@@ -91,11 +91,33 @@ def find_dailymotion_video(query, done_ids):
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
+    # सिर्फ़ इन्हीं शब्दों वाले एक्शन/कल्टीवेशन/पावर वीडियो चुने जाएंगे
+    must_have = [
+        "manhwa", "manhua", "cultivation", "martial", "murim",
+        "system", "dungeon", "level", "immortal", "god", "king",
+        "demon", "sword", "reincarnat", "overpowered", "op ",
+        "sect", "dragon", "magic", "hunter", "donghua", "recap"
+    ]
+    # रोमांस, गर्ल, ड्रामा जैसे शब्द दिखते ही वीडियो छोड़ देगा
+    bad_words = [
+        "girl", "geek", "romance", "romantic", "love", "married",
+        "wife", "husband", "ceo", "kiss", "comedy", "school",
+        "slice of life", "drama", "crush", "date", "wedding", "baby"
+    ]
+
     for item in data.get("list", []):
         vid = item["id"]
-        if vid not in done_ids:
+        title_lower = item.get("title", "").lower()
+        if vid in done_ids:
+            continue
+        if any(bad in title_lower for bad in bad_words):
+            continue
+        if any(good in title_lower for good in must_have):
             return vid, item["title"], int(item.get("duration", 1800)), item["url"]
+
     return None, None, 0, None
+
+
 
 
 def download_video(url, out_path, start_sec=None, end_sec=None):
