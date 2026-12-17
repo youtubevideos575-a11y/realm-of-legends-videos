@@ -1,7 +1,6 @@
-
 import os
 import json
-import math
+import re
 import subprocess
 import datetime
 import asyncio
@@ -93,37 +92,48 @@ def find_cc_video(youtube, query, done_ids):
     return None, None
 
 
-def get_yt_dlp_base_cmd():
-    cmd = [
-        "yt-dlp",
-        "--js-runtimes", "node",
-        "--remote-components", "ejs:github",
-    ]
-    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
-        cmd += ["--cookies", COOKIES_FILE]
-    return cmd
-
-
-def get_video_duration(url):
-    cmd = get_yt_dlp_base_cmd() + ["--get-duration", url]
-    out = subprocess.check_output(cmd, text=True).strip()
-    parts = [int(p) for p in out.split(":")]
-    if len(parts) == 3:
-        return parts[0] * 3600 + parts[1] * 60 + parts[2]
-    elif len(parts) == 2:
-        return parts[0] * 60 + parts[1]
-    return parts[0]
+def get_video_duration_api(youtube, video_id):
+    res = youtube.videos().list(part="contentDetails", id=video_id).execute()
+    items = res.get("items", [])
+    if not items:
+        return 3600
+    iso_dur = items[0]["contentDetails"]["duration"]
+    match = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso_dur)
+    if not match:
+        return 3600
+    hours = int(match.group(1) or 0)
+    minutes = int(match.group(2) or 0)
+    seconds = int(match.group(3) or 0)
+    return hours * 3600 + minutes * 60 + seconds
 
 
 def download_video(url, out_path, start_sec=None, end_sec=None):
-    cmd = get_yt_dlp_base_cmd() + [
-        "-f", "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720]/best",
-        "-o", out_path,
+    base_attempts = [
+        ["yt-dlp", "--extractor-args", "youtube:player_client=tv,web", "--js-runtimes", "node", "--remote-components", "ejs:github"],
+        ["yt-dlp", "--extractor-args", "youtube:player_client=mweb", "--js-runtimes", "node", "--remote-components", "ejs:github"],
+        ["yt-dlp", "--extractor-args", "youtube:player_client=android,ios"],
     ]
-    if start_sec is not None and end_sec is not None:
-        cmd += ["--download-sections", f"*{start_sec}-{end_sec}", "--force-keyframes-at-cuts"]
-    cmd.append(url)
-    subprocess.run(cmd, check=True)
+    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+        base_attempts.insert(0, ["yt-dlp", "--cookies", COOKIES_FILE, "--js-runtimes", "node", "--remote-components", "ejs:github"])
+
+    last_err = None
+    for base_cmd in base_attempts:
+        cmd = base_cmd + [
+            "-f", "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720]/best",
+            "--ignore-errors",
+            "-o", out_path,
+        ]
+        if start_sec is not None and end_sec is not None:
+            cmd += ["--download-sections", f"*{start_sec}-{end_sec}", "--force-keyframes-at-cuts"]
+        cmd.append(url)
+        try:
+            subprocess.run(cmd, check=True)
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                return
+        except Exception as e:
+            last_err = e
+            continue
+    raise RuntimeError(f"All yt-dlp download methods failed: {last_err}")
 
 
 def extract_original_audio_chunks(video_in, chunk_prefix="chunk"):
@@ -278,7 +288,7 @@ def main():
         state["season"] = season
 
         url = "https://" + "www.you" + "tube" + ".com/watch?v=" + vid
-        duration = get_video_duration(url)
+        duration = get_video_duration_api(youtube, vid)
         total_parts = max(1, duration // SINGLE_VIDEO_LIMIT_SEC)
         state["total_parts"] = total_parts
         print(
@@ -288,7 +298,7 @@ def main():
     else:
         state["part"] += 1
         url = "https://" + "www.you" + "tube" + ".com/watch?v=" + state["video_id"]
-        duration = get_video_duration(url)
+        duration = get_video_duration_api(youtube, state["video_id"])
         if not state.get("series_name"):
             series_name, season = resolve_series_name_and_season(state["title"], series_map)
             state["series_name"] = series_name
