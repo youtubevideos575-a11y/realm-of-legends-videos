@@ -1,16 +1,17 @@
 {
   "morning": {
-    "video_id": "x9ukfze",
-    "url": "https://www.dailymotion.com/video/x9ukfze",
-    "title": "THE GIRL AND THE GEEK MANHWA RECAP",
-    "series_name": "The Girl and the Geek",
-    "season": 1,
+    "video_id": "x9nbxhu",
+    "url": "https://www.dailymotion.com/video/x9nbxhu",
+    "title": "Boyfriend Sells Her | Manhwa Recapped E-3",
+    "series_name": "Boyfriend Sells Her",
+    "season": 3,
     "part": 1,
     "total_parts": 1,
     "done_ids": [
-      "x9ukfze"
+      "x9ukfze",
+      "x9nbxhu"
     ],
-    "duration": 5085
+    "duration": 1178
   },
   "afternoon": {
     "video_id": null,
@@ -33,6 +34,7 @@
     "done_ids": []
   },
   "series_map": {
-    "The Girl and the Geek": 1
+    "The Girl and the Geek": 1,
+    "Boyfriend Sells Her": 3
   }
 }
