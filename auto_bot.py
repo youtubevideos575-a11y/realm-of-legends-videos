@@ -135,7 +135,8 @@ def find_dailymotion_video(query, done_ids):
 def download_video(url, out_path, start_sec=None, end_sec=None):
     cmd = [
         "yt-dlp",
-                "-f", "best[height<=720]/best",
+                "--merge-output-format", "mp4",
+
 
         "--ignore-errors",
         "--skip-unavailable-fragments",
