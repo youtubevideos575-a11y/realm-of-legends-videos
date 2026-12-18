@@ -614,3 +614,77 @@ def upload_video(youtube, file_path, title, description, thumb_path=None):
         try:
             status, res = req.next_chunk()
             if status:
+                print(f"Uploading... {int(status.progress() * 100)}%")
+        except Exception as e:
+            print(f"Upload hiccup ({e}), retrying in 10s...")
+            time.sleep(10)
+
+    vid_id = res["id"]
+    print(f"Uploaded successfully! Video ID: {vid_id}")
+
+    if thumb_path and os.path.exists(thumb_path):
+        try:
+            youtube.thumbnails().set(
+                videoId=vid_id,
+                media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg"),
+            ).execute()
+            print(f"Thumbnail uploaded successfully for Video ID: {vid_id}")
+        except Exception as e:
+            print(f"Thumbnail upload skipped (channel verification may be needed): {e}")
+
+
+def main():
+    youtube = get_youtube_client()
+    ch = youtube.channels().list(part="snippet", mine=True).execute()
+    ch_name = ch["items"][0]["snippet"]["title"]
+    print(f"Connected to YouTube Channel: '{ch_name}'")
+
+    slot = get_current_slot()
+    print(f"Selected slot: {slot}")
+    print(f"=== Running {slot.capitalize()} Slot ({SLOTS[slot]['label']}) ===")
+
+    progress = load_progress()
+    series_map = progress.setdefault("series_map", {})
+    state = progress[slot]
+    state["part"] = int(state.get("part", 0)) + 1
+
+    raw_video = "raw_part.mp4"
+    dub_audio = "dub_part.mp3"
+    final_video = "final_part.mp4"
+    thumb_path = "thumb_part.jpg"
+
+    global_blocked_ids = set(state.get("done_ids", []))
+    for s_name, s_data in progress.items():
+        if s_name in SLOTS and isinstance(s_data, dict):
+            global_blocked_ids.update(s_data.get("done_ids", []))
+            if s_data.get("video_id"):
+                global_blocked_ids.add(s_data["video_id"])
+
+    collect_90min_video(state, SLOTS[slot]["query"], raw_video, global_blocked_ids)
+
+    series_name = state.get("series_name")
+    season_num = state.get("season", 1)
+    if not series_name and state.get("title"):
+        series_name, season_num = resolve_series_name_and_season(state["title"], series_map)
+        state["series_name"] = series_name
+        state["season"] = season_num
+    series_label = series_name or "Chinese Cultivation Donghua"
+
+    upload_title = f"{series_label} | Part {state['part']} (90 Min Full English Dub)"
+
+    thumb_file = create_thumbnail(raw_video, thumb_path, series_label, state["part"])
+
+    chunk_files = extract_original_audio_chunks(raw_video)
+    english_text = translate_audio_chunks_to_english(chunk_files)
+    upload_desc = generate_story_description(series_label, season_num, state["part"], english_text)
+
+    asyncio.run(text_to_speech(english_text, dub_audio))
+    merge_video_audio(raw_video, dub_audio, final_video)
+    upload_video(youtube, final_video, upload_title, upload_desc, thumb_file)
+
+    series_map[series_label] = season_num
+    save_progress(progress)
+
+
+if __name__ == "__main__":
+    main()
