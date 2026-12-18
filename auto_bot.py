@@ -15,23 +15,29 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
+try:
+    from PIL import Image, ImageDraw, ImageFont, ImageEnhance
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
 # --- CONFIGURATION ---
 PROGRESS_FILE = "progress.json"
-SINGLE_VIDEO_LIMIT_SEC = 5400  # 1.5 hours (90 minutes) per part
+TARGET_DURATION_SEC = 5400     # कम से कम 1.5 घंटा (90 मिनट) प्रति वीडियो
 CHUNK_DURATION_SEC = 180       # 3-minute audio chunks for clean, loop-free Gemini translation
 
 SLOTS = {
     "morning": {
-        "label": "Martial Arts / Cultivation Donghua",
-        "query": "donghua 2025",
+        "label": "3D Chinese Cultivation Donghua",
+        "query": "3d donghua cultivation",
     },
     "afternoon": {
-        "label": "Action / Power Donghua",
-        "query": "donghua 2026",
+        "label": "3D Chinese Cultivation Donghua",
+        "query": "donghua 3d immortal",
     },
     "evening": {
-        "label": "Cultivation / Fantasy Donghua",
-        "query": "donghua cultivation",
+        "label": "3D Chinese Cultivation Donghua",
+        "query": "chinese 3d donghua",
     },
 }
 
@@ -59,9 +65,9 @@ def load_progress():
                 data["series_map"] = {}
             return data
     return {
-        "morning": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
-        "afternoon": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
-        "evening": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "part": 0, "total_parts": 1, "done_ids": []},
+        "morning": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "duration": 0, "resume_offset": 0, "part": 0, "done_ids": []},
+        "afternoon": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "duration": 0, "resume_offset": 0, "part": 0, "done_ids": []},
+        "evening": {"video_id": None, "url": "", "title": "", "series_name": "", "season": 1, "duration": 0, "resume_offset": 0, "part": 0, "done_ids": []},
         "series_map": {},
     }
 
@@ -79,70 +85,267 @@ def get_youtube_client():
     return build("youtube", "v3", credentials=creds)
 
 
-def find_dailymotion_video(query, done_ids):
+def find_dailymotion_video(query, blocked_ids):
     params = urllib.parse.urlencode({
         "search": query,
         "fields": "id,title,duration,url",
         "limit": 50,
-        "longer_than": 40,  # कम से कम 40 मिनट (ताकि 45 min का Part 1 न छूटे)
-        "sort": "recent",   # नए (2025/2026) डोंगुआ सबसे पहले उठाने के लिए
+        "longer_than": 1800,  # 1800 सेकंड = कम से कम 30 मिनट का वीडियो
+        "sort": "recent",     # नए (2025/2026) डोंगुआ सबसे पहले उठाने के लिए
     })
     api_url = f"https://api.dailymotion.com/videos?{params}"
     req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
-    must_have = [
-        "donghua", "cultivation", "cultivator", "sect",
-        "immortal", "murim", "qi ", "alchemy", "heavenly",
-        "supreme", "emperor", "overpowered", "reincarnat", "dungeon"
+    cultivation_words = [
+        "cultivation", "cultivator", "immortal", "sect", "martial",
+        "qi ", "alchemy", "heavenly", "supreme", "emperor", "overpowered",
+        "reincarnat", "spirit", "god", "dragon", "demon"
     ]
     bad_words = [
         "manhwa", "manhua", "manga", "recap", "recapped", "comic",
-        "webtoon", "panel", "explained", "summary", "slideshow",
+        "motion comic", "webtoon", "panel", "explained", "summary",
+        "slideshow", "still image", "photo", "picture", "novel",
         "documentary", "shaolin", "kung fu", "bruce lee", "live action",
+        "vlog", "travel", "tour", "temple", "buddha", "walk",
+        "walking", "museum", "park", "nature", "scenery", "4k walk",
         "ceo", "billionaire", "pregnant", "romance", "romantic",
         "kiss", "school", "slice of life", "wedding", "baby"
     ]
 
-    # पार्ट 2, 3, E-2, E-3, Season 2, 3 को सीधे शुरू में उठाने से रोकेगा
-    sequel_pattern = re.compile(
-        r"\b(part|pt|ep|episode|e|season|s)\s*[-:]?\s*([2-9]|[1-9]\d+)\b"
-    )
-
     for item in data.get("list", []):
         vid = item["id"]
         title_lower = item.get("title", "").lower()
-        if vid in done_ids:
+        duration = int(item.get("duration", 0))
+        if vid in blocked_ids or duration < 1800:
             continue
         if any(bad in title_lower for bad in bad_words):
             continue
-        # सिर्फ़ तभी उठाएगा जब टाइटल में donghua / anime / animation लिखा हो
-        if not any(tag in title_lower for tag in ["donghua", "anime", "animation"]):
+        if not any(tag in title_lower for tag in ["donghua", "chinese anime"]):
             continue
-        if sequel_pattern.search(title_lower):
-            continue  # Part 2/3/E-3 सीधे छोड़ देगा
-        if any(good in title_lower for good in must_have):
-            return vid, item["title"], int(item.get("duration", 1800)), item["url"]
+        if any(good in title_lower for good in cultivation_words):
+            return vid, item["title"], duration, item["url"]
 
     return None, None, 0, None
 
 
-def download_video(url, out_path, start_sec=None, end_sec=None):
+def download_video_segment(url, out_path, start_sec, end_sec):
     cmd = [
         "yt-dlp",
         "-f", "bv*+ba/best",  # जो भी सबसे ऊँची क्वालिटी (4K/2K/1080p/720p) उपलब्ध हो वही उठाएगा
         "--merge-output-format", "mp4",
         "--ignore-errors",
         "--skip-unavailable-fragments",
+        "--download-sections", f"*{start_sec}-{end_sec}",
+        "--force-keyframes-at-cuts",
         "-o", out_path,
+        url,
     ]
-    if start_sec is not None and end_sec is not None:
-        cmd += ["--download-sections", f"*{start_sec}-{end_sec}", "--force-keyframes-at-cuts"]
-    cmd.append(url)
     subprocess.run(cmd, check=False)
     if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
         raise RuntimeError(f"Download failed completely: {out_path} not created.")
+
+
+def concat_videos(video_files, output_path):
+    if len(video_files) == 1:
+        if video_files[0] != output_path:
+            os.replace(video_files[0], output_path)
+        return
+
+    with open("video_concat_list.txt", "w", encoding="utf-8") as f:
+        for vf in video_files:
+            f.write(f"file '{vf}'\n")
+
+    res = subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "video_concat_list.txt", "-c", "copy", output_path],
+        check=False,
+    )
+    if res.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+        inputs = []
+        filter_parts = []
+        for idx, vf in enumerate(video_files):
+            inputs += ["-i", vf]
+            filter_parts.append(
+                f"[{idx}:v]scale=1280:720:force_original_aspect_ratio=decrease,"
+                f"pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1[v{idx}];"
+                f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{idx}];"
+            )
+        concat_inputs = "".join(f"[v{i}][a{i}]" for i in range(len(video_files)))
+        filter_str = "".join(filter_parts) + f"{concat_inputs}concat=n={len(video_files)}:v=1:a=1[vout][aout]"
+        subprocess.run(
+            ["ffmpeg", "-y"] + inputs + ["-filter_complex", filter_str, "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", output_path],
+            check=True,
+        )
+
+
+def collect_90min_video(state, query, raw_video_out, global_blocked_ids=None):
+    done_ids = state.setdefault("done_ids", [])
+    blocked = set(done_ids) | (set(global_blocked_ids) if global_blocked_ids else set())
+    collected_files = []
+    collected_sec = 0
+    seg_index = 0
+
+    while collected_sec < TARGET_DURATION_SEC:
+        if not state.get("video_id") or not state.get("url"):
+            vid, title, duration, url = find_dailymotion_video(query, blocked)
+            if not vid:
+                if collected_files:
+                    break
+                raise RuntimeError(f"No new Chinese cultivation donghua found for query: {query}")
+            state["video_id"] = vid
+            state["url"] = url
+            state["title"] = title
+            state["duration"] = duration
+            state["resume_offset"] = 0
+            blocked.add(vid)
+            print(f"Picked new video ({duration // 60} min): {title} — {url}")
+
+        start_sec = int(state.get("resume_offset", 0))
+        duration = int(state.get("duration", 0))
+        available_sec = max(0, duration - start_sec)
+
+        if available_sec <= 60:
+            if state["video_id"] not in done_ids:
+                done_ids.append(state["video_id"])
+            blocked.add(state["video_id"])
+            state["video_id"] = None
+            state["url"] = ""
+            state["resume_offset"] = 0
+            continue
+
+        needed_sec = TARGET_DURATION_SEC - collected_sec
+        take_sec = min(available_sec, needed_sec)
+        end_sec = start_sec + take_sec
+
+        seg_file = f"seg_{seg_index}.mp4"
+        print(f"Downloading segment {seg_index + 1}: {start_sec}s to {end_sec}s ({take_sec // 60} min) from {state['title']}")
+        download_video_segment(state["url"], seg_file, start_sec, end_sec)
+        collected_files.append(seg_file)
+        collected_sec += take_sec
+        seg_index += 1
+
+        if end_sec >= duration - 10:
+            if state["video_id"] not in done_ids:
+                done_ids.append(state["video_id"])
+            blocked.add(state["video_id"])
+            state["video_id"] = None
+            state["url"] = ""
+            state["resume_offset"] = 0
+        else:
+            state["resume_offset"] = end_sec
+            break
+
+    concat_videos(collected_files, raw_video_out)
+    for f in collected_files:
+        if f != raw_video_out and os.path.exists(f):
+            os.remove(f)
+    print(f"Prepared combined video of ~{collected_sec // 60} minutes at {raw_video_out}")
+
+
+def create_thumbnail(video_in, thumb_out, series_label, part_num):
+    """वीडियो से 1280x720 का एनिमेटेड फ्रेम निकालकर उस पर साफ़ टाइटल और बैज बनाता है।"""
+    cmd = [
+        "ffmpeg", "-y",
+        "-ss", "00:02:00",  # 2 मिनट पर (इंट्रो छोड़कर असली सीन)
+        "-i", video_in,
+        "-frames:v", "1",
+        "-vf", "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720",
+        thumb_out,
+    ]
+    res = subprocess.run(cmd, check=False)
+    if res.returncode != 0 or not os.path.exists(thumb_out):
+        subprocess.run([
+            "ffmpeg", "-y", "-ss", "00:00:30", "-i", video_in,
+            "-frames:v", "1",
+            "-vf", "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720",
+            thumb_out,
+        ], check=False)
+
+    if not HAS_PIL or not os.path.exists(thumb_out):
+        return thumb_out if os.path.exists(thumb_out) else None
+
+    try:
+        img = Image.open(thumb_out).convert("RGBA")
+        img = ImageEnhance.Contrast(img).enhance(1.15)
+        img = ImageEnhance.Color(img).enhance(1.2)
+
+        overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        for y in range(380, 720):
+            alpha = int(((y - 380) / 340) * 210)
+            draw.line([(0, y), (1280, y)], fill=(0, 0, 0, alpha))
+
+        badge_text = f"PART {part_num}  •  90 MIN ENGLISH DUB"
+        font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+        if os.path.exists(font_path):
+            badge_font = ImageFont.truetype(font_path, 34)
+            title_font = ImageFont.truetype(font_path, 66)
+        else:
+            badge_font = ImageFont.load_default()
+            title_font = ImageFont.load_default()
+
+        draw.rounded_rectangle([40, 36, 590, 96], radius=14, fill=(220, 30, 30, 240))
+        draw.text((62, 48), badge_text, font=badge_font, fill=(255, 255, 255, 255))
+
+        short_title = series_label.upper()[:28]
+        x, y = 50, 560
+        for dx, dy in [(-3, -3), (3, -3), (-3, 3), (3, 3)]:
+            draw.text((x + dx, y + dy), short_title, font=title_font, fill=(0, 0, 0, 255))
+        draw.text((x, y), short_title, font=title_font, fill=(255, 215, 0, 255))
+
+        final_img = Image.alpha_composite(img, overlay).convert("RGB")
+        final_img.save(thumb_out, "JPEG", quality=92)
+        print(f"Thumbnail created: {thumb_out}")
+        return thumb_out
+    except Exception as e:
+        print(f"Thumbnail styling skipped: {e}")
+        return thumb_out
+
+
+def generate_story_description(series_label, season_num, part_num, english_text):
+    """Gemini से इसी वीडियो की असली कहानी की 3–4 लाइन की समरी लिखवाकर पूरा YouTube डिस्क्रिप्शन बनाता है।"""
+    default_summary = (
+        "Step into a world of cultivation, martial arts, and epic immortal battles. "
+        "Watch the full uninterrupted Chinese 3D Donghua dubbed cleanly into English."
+    )
+    story_summary = default_summary
+
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if api_key and english_text:
+        try:
+            client = genai.Client(api_key=api_key)
+            sample_text = english_text[:4000]
+            prompt = (
+                f"Write a short, exciting 3 to 4 sentence YouTube video description summary for this Chinese cultivation donghua episode.\n"
+                f"Series: {series_label} (Season {season_num}, Part {part_num})\n"
+                f"Transcript excerpt:\n{sample_text}\n\n"
+                f"Rules:\n"
+                f"- Summarize only what actually happens in the excerpt.\n"
+                f"- Keep it engaging and spoiler-free for the ending.\n"
+                f"- Output ONLY the 3-4 sentences of plain text (no headings, no hashtags, no quotes)."
+            )
+            resp = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+            )
+            if resp.text and resp.text.strip():
+                story_summary = resp.text.strip()
+        except Exception as e:
+            print(f"Story description generation skipped (using default): {e}")
+
+    return (
+        f"Realm of Legends presents {series_label} — Season {season_num} Part {part_num} (Full 90-Minute English Dub)!\n\n"
+        f"{story_summary}\n\n"
+        f"► Series: {series_label}\n"
+        f"► Season: {season_num} | Part: {part_num}\n"
+        f"► Format: Full English Dub (High Quality)\n"
+        f"► Channel: Realm of Legends\n\n"
+        f"Enjoying the story? Like the video, drop a comment with your favorite moment, and subscribe to Realm of Legends "
+        f"so you never miss the next part!\n\n"
+        f"#donghua #chineseanime #cultivation #englishdub #realmoflegends #martialarts #3ddonghua"
+    )
 
 
 def extract_original_audio_chunks(video_in, chunk_prefix="chunk"):
@@ -172,7 +375,7 @@ def resolve_series_name_and_season(raw_title, series_map):
     client = genai.Client(api_key=api_key)
     existing_names = list(series_map.keys())
     prompt = (
-        f"You are organizing a YouTube channel for donghua and anime dubs.\n"
+        f"You are organizing a YouTube channel for Chinese cultivation donghua dubs.\n"
         f"Original video title: '{raw_title}'\n"
         f"Already used series names on this channel: {json.dumps(existing_names)}\n\n"
         f"Task:\n"
@@ -201,7 +404,6 @@ def resolve_series_name_and_season(raw_title, series_map):
 
 
 def remove_repetition_loop(text):
-    # किसी एक वाक्य ही नहीं, बल्कि बार-बार दोहराए गए पूरे पैराग्राफ़ को भी हटाता है
     sentences = re.split(r'(?<=[.!?])\s+', text.strip())
     cleaned = []
     seen = set()
@@ -257,7 +459,6 @@ def translate_audio_chunks_to_english(chunk_files):
 
 
 def split_text_into_safe_chunks(text, max_chars=1200):
-    # पूरे वाक्य पर ही तोड़ेगा ताकि कोई शब्द बीच से न कटे
     sentences = re.split(r'(?<=[.!?])\s+', text.strip())
     chunks = []
     current = ""
@@ -342,13 +543,13 @@ def merge_video_audio(video_in, audio_in, video_out):
     subprocess.run(cmd, check=True)
 
 
-def upload_video(youtube, file_path, title, description):
-    youtube = get_youtube_client()  # ताज़ा कनेक्शन और टोकन के लिए
+def upload_video(youtube, file_path, title, description, thumb_path=None):
+    youtube = get_youtube_client()
     body = {
         "snippet": {
             "title": title[:95],
             "description": description,
-            "tags": ["donghua", "chinese anime", "cultivation", "realm of legends", "dubbed"],
+            "tags": ["donghua", "chinese anime", "cultivation", "realm of legends", "dubbed", "english dub"],
             "categoryId": "24",
         },
         "status": {
@@ -367,7 +568,19 @@ def upload_video(youtube, file_path, title, description):
         except Exception as e:
             print(f"Upload hiccup ({e}), retrying in 10s...")
             time.sleep(10)
-    print(f"Uploaded successfully! Video ID: {res['id']}")
+
+    vid_id = res["id"]
+    print(f"Uploaded successfully! Video ID: {vid_id}")
+
+    if thumb_path and os.path.exists(thumb_path):
+        try:
+            youtube.thumbnails().set(
+                videoId=vid_id,
+                media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg"),
+            ).execute()
+            print(f"Thumbnail uploaded successfully for Video ID: {vid_id}")
+        except Exception as e:
+            print(f"Thumbnail upload skipped (channel verification may be needed): {e}")
 
 
 def main():
@@ -383,74 +596,46 @@ def main():
     progress = load_progress()
     series_map = progress.setdefault("series_map", {})
     state = progress[slot]
-    total_parts_prev = state.get("total_parts", 1)
-
-    if not state.get("video_id") or not state.get("url") or state.get("part", 0) >= total_parts_prev:
-        vid, title, duration, url = find_dailymotion_video(SLOTS[slot]["query"], state.get("done_ids", []))
-        if not vid:
-            raise RuntimeError(f"No new Dailymotion video found for query: {SLOTS[slot]['query']}")
-        state["video_id"] = vid
-        state["url"] = url
-        state["title"] = title
-        state["duration"] = duration
-        state["part"] = 1
-
-        series_name, season = resolve_series_name_and_season(title, series_map)
-        state["series_name"] = series_name
-        state["season"] = season
-
-        total_parts = max(1, duration // SINGLE_VIDEO_LIMIT_SEC)
-        state["total_parts"] = total_parts
-        print(
-            f"Selected Dailymotion Video ({duration // 60} min): {series_name} | Season {season} — "
-            f"URL: {url} — Splitting into {total_parts} part(s)."
-        )
-    else:
-        state["part"] += 1
-        url = state["url"]
-        duration = state.get("duration", 1800)
-        if not state.get("series_name"):
-            series_name, season = resolve_series_name_and_season(state["title"], series_map)
-            state["series_name"] = series_name
-            state["season"] = season
-        print(
-            f"Continuing Dailymotion Video: {state['series_name']} | Season {state['season']} - "
-            f"Part {state['part']}/{state['total_parts']}"
-        )
+    state["part"] = int(state.get("part", 0)) + 1
 
     raw_video = "raw_part.mp4"
     dub_audio = "dub_part.mp3"
     final_video = "final_part.mp4"
+    thumb_path = "thumb_part.jpg"
 
-    series_label = state["series_name"]
+    # तीनों स्लॉट (morning, afternoon, evening) की इस्तेमाल की गई और चल रही सभी IDs एक साथ निकाल लो
+    global_blocked_ids = set(state.get("done_ids", []))
+    for s_name, s_data in progress.items():
+        if s_name in SLOTS and isinstance(s_data, dict):
+            global_blocked_ids.update(s_data.get("done_ids", []))
+            if s_data.get("video_id"):
+                global_blocked_ids.add(s_data["video_id"])
+
+    collect_90min_video(state, SLOTS[slot]["query"], raw_video, global_blocked_ids)
+
+    series_name = state.get("series_name")
     season_num = state.get("season", 1)
-    total_parts = state["total_parts"]
+    if not series_name and state.get("title"):
+        series_name, season_num = resolve_series_name_and_season(state["title"], series_map)
+        state["series_name"] = series_name
+        state["season"] = season_num
+    series_label = series_name or "Chinese Cultivation Donghua"
 
-    if total_parts == 1:
-        download_video(url, raw_video)
-        upload_title = f"{series_label} | Season {season_num} (Full English Dub)"
-        upload_desc = (
-            f"Realm of Legends presents {series_label} - Season {season_num} (Full Video, English Dub)."
-        )
-    else:
-        seg_len = duration // total_parts
-        start_sec = (state["part"] - 1) * seg_len
-        end_sec = duration if state["part"] == total_parts else state["part"] * seg_len
-        download_video(url, raw_video, start_sec, end_sec)
-        upload_title = f"{series_label} | Season {season_num} Part {state['part']} (English Dub)"
-        upload_desc = (
-            f"Realm of Legends presents {series_label} - Season {season_num} Part {state['part']} (English Dub)."
-        )
+    upload_title = f"{series_label} | Part {state['part']} (90 Min Full English Dub)"
 
+    # वीडियो से थंबनेल बनाना
+    thumb_file = create_thumbnail(raw_video, thumb_path, series_label, state["part"])
+
+    # पहले ऑडियो निकालकर ट्रांसलेट करना ताकि असली कहानी की समरी डिस्क्रिप्शन में डाली जा सके
     chunk_files = extract_original_audio_chunks(raw_video)
     english_text = translate_audio_chunks_to_english(chunk_files)
+    upload_desc = generate_story_description(series_label, season_num, state["part"], english_text)
+
     asyncio.run(text_to_speech(english_text, dub_audio))
     merge_video_audio(raw_video, dub_audio, final_video)
-    upload_video(youtube, final_video, upload_title, upload_desc)
+    upload_video(youtube, final_video, upload_title, upload_desc, thumb_file)
 
-    if state["part"] >= total_parts:
-        state.setdefault("done_ids", []).append(state["video_id"])
-        series_map[series_label] = season_num
+    series_map[series_label] = season_num
     save_progress(progress)
 
 
