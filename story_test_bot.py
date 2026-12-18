@@ -41,7 +41,7 @@ def setup_cookies_file(cookie_path="work/cookies.txt"):
 
 def fetch_title_from_url(video_url, cookie_file=None):
     """Try to read the video title even if YouTube blocks the download."""
-    cmd = ["yt-dlp", "--get-title", "--no-playlist"]
+    cmd = ["yt-dlp", "--js-runtimes", "node", "--get-title", "--no-playlist"]
     if cookie_file:
         cmd.extend(["--cookies", cookie_file])
     cmd.append(video_url)
@@ -62,9 +62,10 @@ def download_video(video_url, fallback_title="", out_video="work/source.mp4", ou
     hd_format = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
 
     attempts = [
-        # 1. Direct link with cookies (YouTube, Dailymotion, Bilibili, etc.)
+        # 1. Cookies + Node.js JS runtime (best quality up to 1080p)
         [
             "yt-dlp",
+            "--js-runtimes", "node",
             *cookie_args,
             "-f", hd_format,
             "--merge-output-format", "mp4",
@@ -72,13 +73,13 @@ def download_video(video_url, fallback_title="", out_video="work/source.mp4", ou
             "-o", out_video,
             video_url,
         ],
-        # 2. YouTube android/ios client fallback with cookies
+        # 2. Cookies + web/mweb client (android/ios skip cookies)
         [
             "yt-dlp",
+            "--js-runtimes", "node",
             *cookie_args,
-            "--extractor-args", "youtube:player_client=android,ios,web",
-            "-f", hd_format,
-            "--merge-output-format", "mp4",
+            "--extractor-args", "youtube:player_client=web,mweb",
+            "-f", "best[ext=mp4]/best",
             "--no-playlist",
             "-o", out_video,
             video_url,
@@ -284,4 +285,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
