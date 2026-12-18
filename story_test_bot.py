@@ -27,11 +27,21 @@ def get_youtube_client():
     return build("youtube", "v3", credentials=creds)
 
 
+def get_cookies_args():
+    """Return --cookies cookies.txt if the file exists and is valid."""
+    cookie_path = "cookies.txt"
+    if os.path.exists(cookie_path) and os.path.getsize(cookie_path) > 50:
+        print("Using cookies.txt for YouTube authentication...")
+        return ["--cookies", cookie_path]
+    return []
+
+
 def fetch_title_from_url(video_url):
     """Try to read the video title even if YouTube blocks the download."""
     try:
+        cmd = ["yt-dlp", *get_cookies_args(), "--get-title", "--no-playlist", video_url]
         res = subprocess.run(
-            ["yt-dlp", "--get-title", "--no-playlist", video_url],
+            cmd,
             capture_output=True,
             text=True,
             timeout=25,
@@ -46,21 +56,24 @@ def fetch_title_from_url(video_url):
 def download_video(video_url, fallback_title="", out_video="work/source.mp4", out_audio="work/source.mp3"):
     os.makedirs("work", exist_ok=True)
     hd_format = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+    cookies_args = get_cookies_args()
 
     attempts = [
-        # 1. Seedha diya gaya link (YouTube, Dailymotion, Bilibili, TikTok, etc.)
+        # 1. Seedha diya gaya link + cookies (if available)
         [
             "yt-dlp",
+            *cookies_args,
             "-f", hd_format,
             "--merge-output-format", "mp4",
             "--no-playlist",
             "-o", out_video,
             video_url,
         ],
-        # 2. YouTube android/ios client fallback
+        # 2. YouTube android/ios/mweb/web client fallback + cookies
         [
             "yt-dlp",
-            "--extractor-args", "youtube:player_client=android,ios,web",
+            *cookies_args,
+            "--extractor-args", "youtube:player_client=android,ios,mweb,web",
             "-f", hd_format,
             "--merge-output-format", "mp4",
             "--no-playlist",
@@ -104,7 +117,7 @@ def download_video(video_url, fallback_title="", out_video="work/source.mp4", ou
 
     if not downloaded:
         raise RuntimeError(
-            "Video download failed from all sources! Please try a direct link from Dailymotion, Bilibili, or another site, and enter the exact video title."
+            "Video download failed from all sources! Please add YT_COOKIES secret in GitHub Actions, or try a direct link from Dailymotion, Bilibili, or another site."
         )
 
     print("Extracting original audio...")
@@ -268,3 +281,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
