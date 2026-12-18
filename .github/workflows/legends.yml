@@ -36,11 +36,16 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set up Node.js (for YouTube JS challenge)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
 
       - name: Install dependencies
-        run: pip install yt-dlp edge-tts google-genai google-api-python-client google-auth pillow
+        run: pip install --upgrade "yt-dlp[default]" edge-tts google-genai google-api-python-client google-auth pillow
 
       - name: Download, Explain & Upload
         env:
@@ -62,4 +67,4 @@ jobs:
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add progress.json || true
           git diff --cached --quiet || (git commit -m "Update progress" && git push)
-
+concurrency:
