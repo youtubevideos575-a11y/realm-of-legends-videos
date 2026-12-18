@@ -41,6 +41,7 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
           VIDEO_URL: ${{ github.event.inputs.video_url }}
           VIDEO_TITLE: ${{ github.event.inputs.video_title }}
           VOICE_NAME: ${{ github.event.inputs.voice_name }}
