@@ -53,7 +53,7 @@ def get_youtube_client():
 
 
 # --- 1. DOWNLOAD ANY URL (YOUTUBE FIX + NO LENGTH LIMIT) ---
-def _yt_base_args(use_cookies=True, client="android,web"):
+def _yt_base_args(use_cookies=True, client="web"):
     args = [
         "--no-playlist",
         "--extractor-args", f"youtube:player_client={client}",
@@ -64,7 +64,7 @@ def _yt_base_args(use_cookies=True, client="android,web"):
 
 
 def get_video_info(url):
-    cmd = ["yt-dlp", "--dump-json"] + _yt_base_args(use_cookies=True) + [url]
+    cmd = ["yt-dlp", "--dump-json"] + _yt_base_args(use_cookies=True, client="mweb,web") + [url]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0 or not res.stdout.strip():
         return {"title": "Cultivation Donghua Story", "duration": 0}
@@ -80,9 +80,10 @@ def get_video_info(url):
 
 def download_full_video(url, out_path):
     attempts = [
-        {"use_cookies": True, "client": "android,web", "fmt": "bv*+ba/b"},
-        {"use_cookies": True, "client": "ios,web", "fmt": "best"},
-        {"use_cookies": False, "client": "android,web", "fmt": "best"},
+        {"use_cookies": True, "client": "mweb,web"},
+        {"use_cookies": True, "client": "tv_embedded,web"},
+        {"use_cookies": True, "client": "web_creator,web"},
+        {"use_cookies": True, "client": "web"},
     ]
     for idx, opt in enumerate(attempts, start=1):
         if os.path.exists(out_path):
@@ -90,7 +91,6 @@ def download_full_video(url, out_path):
         print(f"Download attempt {idx}/{len(attempts)} (cookies={opt['use_cookies']}, client={opt['client']})...")
         cmd = [
             "yt-dlp",
-            "-f", opt["fmt"],
             "--merge-output-format", "mp4",
             "--ignore-errors",
             "--skip-unavailable-fragments",
