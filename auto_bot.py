@@ -1,4 +1,3 @@
-
 import time
 import os
 import re
@@ -53,11 +52,19 @@ def get_youtube_client():
     return build("youtube", "v3", credentials=creds)
 
 
-# --- 1. DOWNLOAD ANY URL (NO LENGTH LIMIT) ---
+# --- 1. DOWNLOAD ANY URL (YOUTUBE FIX + NO LENGTH LIMIT) ---
+def _yt_base_args(use_cookies=True, client="android,web"):
+    args = [
+        "--no-playlist",
+        "--extractor-args", f"youtube:player_client={client}",
+    ]
+    if use_cookies and os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 10:
+        args.extend(["--cookies", "cookies.txt"])
+    return args
+
+
 def get_video_info(url):
-    cmd = ["yt-dlp", "--dump-json", "--no-playlist", url]
-    if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 10:
-        cmd.extend(["--cookies", "cookies.txt"])
+    cmd = ["yt-dlp", "--dump-json"] + _yt_base_args(use_cookies=True) + [url]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0 or not res.stdout.strip():
         return {"title": "Cultivation Donghua Story", "duration": 0}
@@ -72,22 +79,31 @@ def get_video_info(url):
 
 
 def download_full_video(url, out_path):
-    cmd = [
-        "yt-dlp",
-        "-f", "bv*+ba/best",
-        "--merge-output-format", "mp4",
-        "--no-playlist",
-        "--ignore-errors",
-        "--skip-unavailable-fragments",
-        "-o", out_path,
-        url,
+    attempts = [
+        {"use_cookies": True, "client": "android,web", "fmt": "bv*+ba/b"},
+        {"use_cookies": True, "client": "ios,web", "fmt": "best"},
+        {"use_cookies": False, "client": "android,web", "fmt": "best"},
     ]
-    if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 10:
-        cmd.extend(["--cookies", "cookies.txt"])
-    subprocess.run(cmd, check=False)
-    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
-        raise RuntimeError(f"Download failed for URL: {url}")
-    print(f"Downloaded full video: {out_path} ({os.path.getsize(out_path) // (1024*1024)} MB)")
+    for idx, opt in enumerate(attempts, start=1):
+        if os.path.exists(out_path):
+            os.remove(out_path)
+        print(f"Download attempt {idx}/{len(attempts)} (cookies={opt['use_cookies']}, client={opt['client']})...")
+        cmd = [
+            "yt-dlp",
+            "-f", opt["fmt"],
+            "--merge-output-format", "mp4",
+            "--ignore-errors",
+            "--skip-unavailable-fragments",
+        ] + _yt_base_args(use_cookies=opt["use_cookies"], client=opt["client"]) + [
+            "-o", out_path,
+            url,
+        ]
+        subprocess.run(cmd, check=False)
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 10000:
+            print(f"Downloaded full video: {out_path} ({os.path.getsize(out_path) // (1024*1024)} MB)")
+            return
+
+    raise RuntimeError(f"Download failed for URL after all attempts: {url}")
 
 
 # --- 2. EXTRACT ORIGINAL AUDIO CHUNKS ---
