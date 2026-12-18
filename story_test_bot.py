@@ -1,7 +1,9 @@
+
 import os
 import sys
 import subprocess
 import json
+import re
 import gdown
 import edge_tts
 import asyncio
@@ -16,7 +18,12 @@ INPUT_VIDEO = "input.mp4"
 
 if video_source.startswith("http"):
     print(f"Downloading large video from Google Drive: {video_source}")
-    gdown.download(video_source, INPUT_VIDEO, quiet=False, fuzzy=True)
+    match = re.search(r"/d/([a-zA-Z0-9_-]+)", video_source)
+    if match:
+        file_id = match.group(1)
+        gdown.download(id=file_id, output=INPUT_VIDEO, quiet=False)
+    else:
+        gdown.download(video_source, INPUT_VIDEO, quiet=False)
 else:
     if video_source != INPUT_VIDEO and os.path.exists(video_source):
         os.rename(video_source, INPUT_VIDEO)
