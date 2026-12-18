@@ -1,4 +1,3 @@
-
 import os
 import json
 import time
@@ -119,19 +118,26 @@ Reply ONLY in valid JSON with this exact format:
 
 def generate_image_pollinations(prompt_text, out_path, seed=42):
     encoded = urllib.parse.quote(prompt_text, safe="")
-    url = "https://image.pollinations.ai/prompt/" + encoded + f"?width=1280&height=720&model=flux&seed={seed}&nologo=true"
+    urls_to_try = [
+        "[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/)" + encoded + f"?width=1280&height=720&model=flux&seed={seed}&nologo=true",
+        "[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/)" + encoded + f"?width=1280&height=720&model=turbo&seed={seed}&nologo=true",
+        "[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/)" + encoded + f"?width=1280&height=720&seed={seed}&nologo=true",
+    ]
     for attempt in range(4):
-        try:
-            r = requests.get(url, timeout=90)
-            if r.status_code == 200 and len(r.content) > 15000:
-                with open(out_path, "wb") as f:
-                    f.write(r.content)
-                print(f"Saved image: {out_path} ({len(r.content) // 1024} KB)")
-                return True
-            print(f"Image retry {attempt + 1}/4 (status {r.status_code})...")
-        except Exception as e:
-            print(f"Image error retry {attempt + 1}/4: {e}")
-        time.sleep(5)
+        for url in urls_to_try:
+            try:
+                r = requests.get(url, timeout=90)
+                if r.status_code == 200 and len(r.content) > 15000:
+                    with open(out_path, "wb") as f:
+                        f.write(r.content)
+                    print(f"Saved image: {out_path} ({len(r.content) // 1024} KB)")
+                    time.sleep(3)
+                    return True
+                print(f"Image retry {attempt + 1}/4 (status {r.status_code})...")
+            except Exception as e:
+                print(f"Image error retry {attempt + 1}/4: {e}")
+            time.sleep(4)
+        time.sleep(8)
     raise RuntimeError(f"Failed to generate image: {out_path}")
 
 
