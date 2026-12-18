@@ -28,16 +28,16 @@ CHUNK_DURATION_SEC = 180       # 3-minute audio chunks for clean, loop-free Gemi
 
 SLOTS = {
     "morning": {
-        "label": "3D Chinese Cultivation Donghua",
-        "query": "3d donghua cultivation",
+        "label": "Chinese Cultivation Donghua",
+        "query": "donghua cultivation",
     },
     "afternoon": {
-        "label": "3D Chinese Cultivation Donghua",
-        "query": "donghua 3d immortal",
+        "label": "Chinese Cultivation Donghua",
+        "query": "donghua immortal",
     },
     "evening": {
-        "label": "3D Chinese Cultivation Donghua",
-        "query": "chinese 3d donghua",
+        "label": "Chinese Cultivation Donghua",
+        "query": "chinese donghua",
     },
 }
 
@@ -86,22 +86,20 @@ def get_youtube_client():
 
 
 def find_dailymotion_video(query, blocked_ids):
-    params = urllib.parse.urlencode({
-        "search": query,
-        "fields": "id,title,duration,url",
-        "limit": 50,
-        "longer_than": 1800,  # 1800 सेकंड = कम से कम 30 मिनट का वीडियो
-        "sort": "recent",     # नए (2025/2026) डोंगुआ सबसे पहले उठाने के लिए
-    })
-    api_url = f"https://api.dailymotion.com/videos?{params}"
-    req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    fallback_queries = [
+        query,
+        "donghua cultivation",
+        "donghua full",
+        "chinese anime",
+        "donghua 2025",
+        "donghua 2026",
+    ]
 
     cultivation_words = [
         "cultivation", "cultivator", "immortal", "sect", "martial",
         "qi ", "alchemy", "heavenly", "supreme", "emperor", "overpowered",
-        "reincarnat", "spirit", "god", "dragon", "demon"
+        "reincarnat", "spirit", "god", "dragon", "demon", "sword", "king",
+        "master", "legend", "battle", "donghua", "season", "full"
     ]
     bad_words = [
         "manhwa", "manhua", "manga", "recap", "recapped", "comic",
@@ -114,18 +112,32 @@ def find_dailymotion_video(query, blocked_ids):
         "kiss", "school", "slice of life", "wedding", "baby"
     ]
 
-    for item in data.get("list", []):
-        vid = item["id"]
-        title_lower = item.get("title", "").lower()
-        duration = int(item.get("duration", 0))
-        if vid in blocked_ids or duration < 1800:
-            continue
-        if any(bad in title_lower for bad in bad_words):
-            continue
-        if not any(tag in title_lower for tag in ["donghua", "chinese anime"]):
-            continue
-        if any(good in title_lower for good in cultivation_words):
-            return vid, item["title"], duration, item["url"]
+    for q in fallback_queries:
+        params = urllib.parse.urlencode({
+            "search": q,
+            "fields": "id,title,duration,url",
+            "limit": 50,
+            "longer_than": 1800,  # कम से कम 30 मिनट का वीडियो
+            "sort": "relevance",
+        })
+        api_url = f"https://api.dailymotion.com/videos?{params}"
+        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        for item in data.get("list", []):
+            vid = item["id"]
+            title_lower = item.get("title", "").lower()
+            duration = int(item.get("duration", 0))
+            if vid in blocked_ids or duration < 1800:
+                continue
+            if any(bad in title_lower for bad in bad_words):
+                continue
+            if not any(tag in title_lower for tag in ["donghua", "chinese anime"]):
+                continue
+            if any(good in title_lower for good in cultivation_words):
+                print(f"Matched using query '{q}': {item['title']}")
+                return vid, item["title"], duration, item["url"]
 
     return None, None, 0, None
 
@@ -247,7 +259,7 @@ def create_thumbnail(video_in, thumb_out, series_label, part_num):
     """वीडियो से 1280x720 का एनिमेटेड फ्रेम निकालकर उस पर साफ़ टाइटल और बैज बनाता है।"""
     cmd = [
         "ffmpeg", "-y",
-        "-ss", "00:02:00",  # 2 मिनट पर (इंट्रो छोड़कर असली सीन)
+        "-ss", "00:02:00",
         "-i", video_in,
         "-frames:v", "1",
         "-vf", "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720",
@@ -308,7 +320,7 @@ def generate_story_description(series_label, season_num, part_num, english_text)
     """Gemini से इसी वीडियो की असली कहानी की 3–4 लाइन की समरी लिखवाकर पूरा YouTube डिस्क्रिप्शन बनाता है।"""
     default_summary = (
         "Step into a world of cultivation, martial arts, and epic immortal battles. "
-        "Watch the full uninterrupted Chinese 3D Donghua dubbed cleanly into English."
+        "Watch the full uninterrupted Chinese Donghua dubbed cleanly into English."
     )
     story_summary = default_summary
 
@@ -344,7 +356,7 @@ def generate_story_description(series_label, season_num, part_num, english_text)
         f"► Channel: Realm of Legends\n\n"
         f"Enjoying the story? Like the video, drop a comment with your favorite moment, and subscribe to Realm of Legends "
         f"so you never miss the next part!\n\n"
-        f"#donghua #chineseanime #cultivation #englishdub #realmoflegends #martialarts #3ddonghua"
+        f"#donghua #chineseanime #cultivation #englishdub #realmoflegends #martialarts"
     )
 
 
@@ -527,7 +539,6 @@ async def text_to_speech(text, out_audio):
 
 
 def merge_video_audio(video_in, audio_in, video_out):
-    # बैकग्राउंड साउंड को एकदम कम (5%) और ऊपर की इंग्लिश आवाज़ को तेज़ और साफ़ (130%) रखेगा
     cmd = [
         "ffmpeg", "-y",
         "-i", video_in,
@@ -603,7 +614,6 @@ def main():
     final_video = "final_part.mp4"
     thumb_path = "thumb_part.jpg"
 
-    # तीनों स्लॉट (morning, afternoon, evening) की इस्तेमाल की गई और चल रही सभी IDs एक साथ निकाल लो
     global_blocked_ids = set(state.get("done_ids", []))
     for s_name, s_data in progress.items():
         if s_name in SLOTS and isinstance(s_data, dict):
@@ -623,10 +633,8 @@ def main():
 
     upload_title = f"{series_label} | Part {state['part']} (90 Min Full English Dub)"
 
-    # वीडियो से थंबनेल बनाना
     thumb_file = create_thumbnail(raw_video, thumb_path, series_label, state["part"])
 
-    # पहले ऑडियो निकालकर ट्रांसलेट करना ताकि असली कहानी की समरी डिस्क्रिप्शन में डाली जा सके
     chunk_files = extract_original_audio_chunks(raw_video)
     english_text = translate_audio_chunks_to_english(chunk_files)
     upload_desc = generate_story_description(series_label, season_num, state["part"], english_text)
