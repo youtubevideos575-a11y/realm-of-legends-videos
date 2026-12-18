@@ -84,9 +84,10 @@ Reply ONLY in valid JSON with this exact format:
 """
     print("Auto-generating 5-minute cultivation story & 12 scenes with Gemini...")
     models_to_try = [
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
         "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
-        "gemini-3-flash",
     ]
     resp = None
     last_err = None
