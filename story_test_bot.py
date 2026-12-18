@@ -81,12 +81,30 @@ Reply ONLY in valid JSON with this exact format:
   ]
 }}
 """
-    print("Auto-generating 5-minute cultivation story & 12 scenes with Gemini...")
-    resp = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        print("Auto-generating 5-minute cultivation story & 12 scenes with Gemini...")
+    models_to_try = [
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash",
+    ]
+    resp = None
+    last_err = None
+    for m_name in models_to_try:
+        try:
+            print(f"Trying model: {m_name}...")
+            resp = client.models.generate_content(
+                model=m_name,
+                contents=prompt,
+            )
+            print(f"Success with {m_name}!")
+            break
+        except Exception as e:
+            print(f"{m_name} failed ({e}), trying next model...")
+            last_err = e
+            time.sleep(3)
+    if resp is None:
+        raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
 
-        contents=prompt,
-    )
     txt = (resp.text or "").strip()
     if txt.startswith("```"):
         txt = txt.strip("`")
