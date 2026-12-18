@@ -60,7 +60,7 @@ subprocess.run([
     "ffmpeg", "-y", "-i", vocals_path, "-b:a", "64k", "vocals.mp3"
 ], check=True)
 
-# 4. Gemini se English dubbing script banao
+# 4. Gemini se English dubbing script banao (3.5, 3.0, 2.5, 2.0, 1.5 + Auto-List Fallback)
 print("Translating dialogue to English using Gemini...")
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 audio_file = client.files.upload(file="vocals.mp3")
@@ -71,16 +71,66 @@ prompt = (
     "Output ONLY the spoken English script—no timestamps, no speaker labels, no extra commentary."
 )
 
-response = client.models.generate_content(
-    model="gemini-2.5-flash",
-    contents=[audio_file, prompt]
-)
+GEMINI_MODELS = [
+    "gemini-3.5-flash",
+    "gemini-3.5-pro",
+    "gemini-3.0-flash",
+    "gemini-3.0-pro",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
+]
+
+response = None
+last_error = None
+for model_name in GEMINI_MODELS:
+    try:
+        print(f"Trying model: {model_name}...")
+        response = client.models.generate_content(
+            model=model_name,
+            contents=[audio_file, prompt]
+        )
+        print(f"Success with model: {model_name}")
+        break
+    except Exception as e:
+        print(f"Model {model_name} failed: {e}")
+        last_error = e
+
+# Auto-detect fallback: agar upar wali list ka koi model na chale to available list se chuno
+if response is None:
+    print("Trying auto-detected available models...")
+    try:
+        for m in client.models.list():
+            m_name = getattr(m, "name", "")
+            if "gemini" in m_name.lower() and ("flash" in m_name.lower() or "pro" in m_name.lower()):
+                clean_name = m_name.replace("models/", "")
+                if clean_name in GEMINI_MODELS:
+                    continue
+                try:
+                    print(f"Trying auto-detected model: {clean_name}...")
+                    response = client.models.generate_content(
+                        model=clean_name,
+                        contents=[audio_file, prompt]
+                    )
+                    print(f"Success with auto-detected model: {clean_name}")
+                    break
+                except Exception as e:
+                    print(f"Auto-detected model {clean_name} failed: {e}")
+                    last_error = e
+    except Exception as e:
+        last_error = e
+
+if response is None:
+    raise RuntimeError(f"Saare Gemini models fail ho gaye! Last error: {last_error}")
+
 english_script = response.text.strip()
 print("English Script:\n", english_script)
 
 # 5. Edge-TTS se behtar English voice generate karo
 async def make_tts(text, out_file):
-    # Zyada damdaar aur natural awaaz
     communicate = edge_tts.Communicate(text, "en-US-AndrewMultilingualNeural", rate="+5%")
     await communicate.save(out_file)
 
@@ -124,4 +174,3 @@ media = MediaFileUpload("output_dubbed.mp4", chunksize=-1, resumable=True)
 request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 res = request.execute()
 print(f"Done! Uploaded Video ID: {res.get('id')}")
-
