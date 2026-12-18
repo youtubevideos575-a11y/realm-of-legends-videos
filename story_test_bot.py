@@ -27,13 +27,28 @@ def get_youtube_client():
     return build("youtube", "v3", credentials=creds)
 
 
+def fetch_title_from_url(video_url):
+    """Try to read the video title even if YouTube blocks the download."""
+    try:
+        res = subprocess.run(
+            ["yt-dlp", "--get-title", "--no-playlist", video_url],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip().splitlines()[0]
+    except Exception:
+        pass
+    return ""
+
+
 def download_video(video_url, fallback_title="", out_video="work/source.mp4", out_audio="work/source.mp3"):
     os.makedirs("work", exist_ok=True)
-    # 1080p Full HD best quality format
     hd_format = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
 
     attempts = [
-        # 1. Seedha diya gaya link (YouTube ya koi bhi website jaise Dailymotion, Bilibili, etc.)
+        # 1. Seedha diya gaya link (YouTube, Dailymotion, Bilibili, TikTok, etc.)
         [
             "yt-dlp",
             "-f", hd_format,
@@ -42,7 +57,7 @@ def download_video(video_url, fallback_title="", out_video="work/source.mp4", ou
             "-o", out_video,
             video_url,
         ],
-        # 2. YouTube bot/player block bypass ke saath dobara koshish
+        # 2. YouTube android/ios client fallback
         [
             "yt-dlp",
             "--extractor-args", "youtube:player_client=android,ios,web",
@@ -54,15 +69,23 @@ def download_video(video_url, fallback_title="", out_video="work/source.mp4", ou
         ],
     ]
 
-    # 3. Agar YouTube bilkul fail ho jaye to Dailymotion se wahi title search karke utha lo
-    if fallback_title and fallback_title.lower() != "english dubbed manhwa":
+    # Agar YouTube se fail ho jaye to Dailymotion search ke liye title taiyar karo
+    search_title = (fallback_title or "").strip()
+    if not search_title or search_title.lower() == "english dubbed manhwa":
+        print("Trying to auto-detect title from link for Dailymotion fallback...")
+        auto_title = fetch_title_from_url(video_url)
+        if auto_title:
+            search_title = auto_title
+            print(f"Auto-detected title: {search_title}")
+
+    if search_title and search_title.lower() != "english dubbed manhwa":
         attempts.append([
             "yt-dlp",
             "-f", hd_format,
             "--merge-output-format", "mp4",
             "--max-downloads", "1",
             "-o", out_video,
-            f"dmsearch1:{fallback_title}",
+            f"dmsearch1:{search_title}",
         ])
 
     downloaded = False
@@ -81,7 +104,7 @@ def download_video(video_url, fallback_title="", out_video="work/source.mp4", ou
 
     if not downloaded:
         raise RuntimeError(
-            "Video download failed from all sources! Please try a direct link from Dailymotion, Bilibili, or another site."
+            "Video download failed from all sources! Please try a direct link from Dailymotion, Bilibili, or another site, and enter the exact video title."
         )
 
     print("Extracting original audio...")
