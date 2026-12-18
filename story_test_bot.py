@@ -1,9 +1,16 @@
-
 import os
 import sys
 import subprocess
 import json
 import re
+
+# Auto-check: agar numpy missing ho to pehle install kar lo
+try:
+    import numpy
+except ImportError:
+    print("numpy missing hai, install kar raha hoon...")
+    subprocess.run([sys.executable, "-m", "pip", "install", "numpy"], check=True)
+
 import gdown
 import edge_tts
 import asyncio
@@ -117,3 +124,4 @@ media = MediaFileUpload("output_dubbed.mp4", chunksize=-1, resumable=True)
 request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 res = request.execute()
 print(f"Done! Uploaded Video ID: {res.get('id')}")
+
