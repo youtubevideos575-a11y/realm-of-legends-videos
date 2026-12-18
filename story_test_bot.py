@@ -60,18 +60,21 @@ subprocess.run([
     "ffmpeg", "-y", "-i", vocals_path, "-b:a", "64k", "vocals.mp3"
 ], check=True)
 
-# 4. Gemini se smooth storytelling / explaining script banao
-print("Creating smooth English narration script using Gemini...")
+# 4. Gemini se teeno reference videos jaisi smooth storytelling script banao
+print("Creating engaging English narration script using Gemini...")
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 audio_file = client.files.upload(file="vocals.mp3")
 
 prompt = (
-    "Listen carefully to this anime/donghua audio. Instead of doing a rigid word-for-word dub, "
-    "adapt the story into a smooth, engaging third-person English narration—just like popular "
-    "manhwa/donghua recap channels (e.g., explaining what happens clearly and naturally). "
-    "Remove unnecessary filler, repetitions, and awkward pauses while keeping the full plot and "
-    "character actions intact. Write in simple, natural, flowing English sentences. "
-    "Output ONLY the spoken narration script—no timestamps, no speaker labels, no stage directions, no extra commentary."
+    "Listen carefully to this anime/donghua audio and adapt it into a smooth, gripping, "
+    "binge-worthy English storytelling script (combining a snappy hook, clear third-person narration, "
+    "and crisp punchy dialogue where it matters most—like top manhwa/donghua recap channels). "
+    "Follow these exact rules:\n"
+    "1. Start immediately with the strongest hook, conflict, or challenge—no boring intros.\n"
+    "2. Use short, simple, everyday English sentences that flow smoothly when spoken aloud.\n"
+    "3. Keep system notifications, rewards, breakthroughs, and crowd reactions clear and exciting.\n"
+    "4. Cut all filler, awkward pauses, and repetitive lines while keeping the full plot intact.\n"
+    "5. Output ONLY the spoken English narration script—no timestamps, no speaker labels, no stage directions, no extra commentary."
 )
 
 GEMINI_MODELS = [
@@ -132,15 +135,15 @@ if response is None:
 english_script = response.text.strip()
 print("English Narration Script:\n", english_script)
 
-# 5. Edge-TTS se smooth, calm storytelling voice generate karo
+# 5. Edge-TTS se smooth, natural storytelling voice generate karo
 async def make_tts(text, out_file):
-    communicate = edge_tts.Communicate(text, "en-US-AndrewMultilingualNeural", rate="-5%")
+    communicate = edge_tts.Communicate(text, "en-US-AndrewMultilingualNeural", rate="-2%")
     await communicate.save(out_file)
 
 print("Generating English voiceover...")
 asyncio.run(make_tts(english_script, "english_dub.mp3"))
 
-# 6. Halka background music (0.18) + Saaf English narration (1.4) mix karo
+# 6. Halka background music (0.15) + Saaf English narration (1.45) mix karo
 print("Merging English narration + low background music into video...")
 subprocess.run([
     "ffmpeg", "-y",
@@ -148,7 +151,7 @@ subprocess.run([
     "-i", bg_music_path,
     "-i", "english_dub.mp3",
     "-filter_complex",
-    "[1:a]volume=0.18[bg];[2:a]volume=1.4[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+    "[1:a]volume=0.15[bg];[2:a]volume=1.45[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]",
     "-map", "0:v",
     "-map", "[aout]",
     "-c:v", "copy",
