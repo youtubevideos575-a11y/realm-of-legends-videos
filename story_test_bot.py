@@ -60,15 +60,18 @@ subprocess.run([
     "ffmpeg", "-y", "-i", vocals_path, "-b:a", "64k", "vocals.mp3"
 ], check=True)
 
-# 4. Gemini se English dubbing script banao (3.5, 3.0, 2.5, 2.0, 1.5 + Auto-List Fallback)
-print("Translating dialogue to English using Gemini...")
+# 4. Gemini se smooth storytelling / explaining script banao
+print("Creating smooth English narration script using Gemini...")
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 audio_file = client.files.upload(file="vocals.mp3")
 
 prompt = (
-    "Listen to this audio carefully and translate the spoken dialogue into natural, "
-    "dramatic English suitable for an anime/donghua dub. "
-    "Output ONLY the spoken English script—no timestamps, no speaker labels, no extra commentary."
+    "Listen carefully to this anime/donghua audio. Instead of doing a rigid word-for-word dub, "
+    "adapt the story into a smooth, engaging third-person English narration—just like popular "
+    "manhwa/donghua recap channels (e.g., explaining what happens clearly and naturally). "
+    "Remove unnecessary filler, repetitions, and awkward pauses while keeping the full plot and "
+    "character actions intact. Write in simple, natural, flowing English sentences. "
+    "Output ONLY the spoken narration script—no timestamps, no speaker labels, no stage directions, no extra commentary."
 )
 
 GEMINI_MODELS = [
@@ -99,7 +102,7 @@ for model_name in GEMINI_MODELS:
         print(f"Model {model_name} failed: {e}")
         last_error = e
 
-# Auto-detect fallback: agar upar wali list ka koi model na chale to available list se chuno
+# Auto-detect fallback
 if response is None:
     print("Trying auto-detected available models...")
     try:
@@ -127,25 +130,25 @@ if response is None:
     raise RuntimeError(f"Saare Gemini models fail ho gaye! Last error: {last_error}")
 
 english_script = response.text.strip()
-print("English Script:\n", english_script)
+print("English Narration Script:\n", english_script)
 
-# 5. Edge-TTS se behtar English voice generate karo
+# 5. Edge-TTS se smooth, calm storytelling voice generate karo
 async def make_tts(text, out_file):
-    communicate = edge_tts.Communicate(text, "en-US-AndrewMultilingualNeural", rate="+5%")
+    communicate = edge_tts.Communicate(text, "en-US-AndrewMultilingualNeural", rate="-5%")
     await communicate.save(out_file)
 
 print("Generating English voiceover...")
 asyncio.run(make_tts(english_script, "english_dub.mp3"))
 
-# 6. Background music (no_vocals.wav) + Nayi English voice ko mix karke video mein lagao
-print("Merging English voice + original background music into video...")
+# 6. Halka background music (0.18) + Saaf English narration (1.4) mix karo
+print("Merging English narration + low background music into video...")
 subprocess.run([
     "ffmpeg", "-y",
     "-i", INPUT_VIDEO,
     "-i", bg_music_path,
     "-i", "english_dub.mp3",
     "-filter_complex",
-    "[1:a]volume=0.85[bg];[2:a]volume=1.3[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+    "[1:a]volume=0.18[bg];[2:a]volume=1.4[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]",
     "-map", "0:v",
     "-map", "[aout]",
     "-c:v", "copy",
@@ -161,8 +164,8 @@ youtube = build("youtube", "v3", credentials=creds)
 
 body = {
     "snippet": {
-        "title": "English Dubbed Donghua",
-        "description": "Auto-dubbed into English with background music.\n#Donghua #Manhwa #EnglishDub #Anime",
+        "title": "English Explained Donghua",
+        "description": "Smooth English narration with background music.\n#Donghua #Manhwa #EnglishRecap #Anime",
         "categoryId": "1"
     },
     "status": {
