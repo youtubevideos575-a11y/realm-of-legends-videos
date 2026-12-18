@@ -27,19 +27,24 @@ def get_youtube_client():
     return build("youtube", "v3", credentials=creds)
 
 
-def get_cookies_args():
-    """Return --cookies cookies.txt if the file exists and is valid."""
+def setup_cookies():
+    """Create cookies.txt automatically from YT_COOKIES env var if provided."""
     cookie_path = "cookies.txt"
+    yt_cookies = os.environ.get("YT_COOKIES", "").strip()
+    if yt_cookies and not os.path.exists(cookie_path):
+        with open(cookie_path, "w", encoding="utf-8") as f:
+            f.write(yt_cookies + "\n")
     if os.path.exists(cookie_path) and os.path.getsize(cookie_path) > 50:
         print("Using cookies.txt for YouTube authentication...")
         return ["--cookies", cookie_path]
+    print("No valid cookies.txt or YT_COOKIES found.")
     return []
 
 
-def fetch_title_from_url(video_url):
+def fetch_title_from_url(video_url, cookies_args):
     """Try to read the video title even if YouTube blocks the download."""
     try:
-        cmd = ["yt-dlp", *get_cookies_args(), "--get-title", "--no-playlist", video_url]
+        cmd = ["yt-dlp", *cookies_args, "--get-title", "--no-playlist", video_url]
         res = subprocess.run(
             cmd,
             capture_output=True,
@@ -56,7 +61,7 @@ def fetch_title_from_url(video_url):
 def download_video(video_url, fallback_title="", out_video="work/source.mp4", out_audio="work/source.mp3"):
     os.makedirs("work", exist_ok=True)
     hd_format = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
-    cookies_args = get_cookies_args()
+    cookies_args = setup_cookies()
 
     attempts = [
         # 1. Seedha diya gaya link + cookies (if available)
@@ -86,7 +91,7 @@ def download_video(video_url, fallback_title="", out_video="work/source.mp4", ou
     search_title = (fallback_title or "").strip()
     if not search_title or search_title.lower() == "english dubbed manhwa":
         print("Trying to auto-detect title from link for Dailymotion fallback...")
-        auto_title = fetch_title_from_url(video_url)
+        auto_title = fetch_title_from_url(video_url, cookies_args)
         if auto_title:
             search_title = auto_title
             print(f"Auto-detected title: {search_title}")
@@ -117,7 +122,7 @@ def download_video(video_url, fallback_title="", out_video="work/source.mp4", ou
 
     if not downloaded:
         raise RuntimeError(
-            "Video download failed from all sources! Please add YT_COOKIES secret in GitHub Actions, or try a direct link from Dailymotion, Bilibili, or another site."
+            "Video download failed from all sources! Please make sure YT_COOKIES secret is set and passed to the workflow, or try a direct link from Dailymotion, Bilibili, or another site."
         )
 
     print("Extracting original audio...")
@@ -281,4 +286,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
