@@ -119,7 +119,7 @@ Reply ONLY in valid JSON with this exact format:
 
 def generate_image_pollinations(prompt_text, out_path, seed=42):
     encoded = urllib.parse.quote(prompt_text, safe="")
-     url = "https://image.pollinations.ai/prompt/" + encoded + f"?width=1280&height=720&model=flux&seed={seed}&nologo=true"
+    url = "https://image.pollinations.ai/prompt/" + encoded + f"?width=1280&height=720&model=flux&seed={seed}&nologo=true"
     for attempt in range(4):
         try:
             r = requests.get(url, timeout=90)
