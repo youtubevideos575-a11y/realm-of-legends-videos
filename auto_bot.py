@@ -11,6 +11,7 @@ import asyncio
 import glob
 import edge_tts
 from google import genai
+from google.genai import types
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
@@ -85,22 +86,55 @@ def get_youtube_client():
     return build("youtube", "v3", credentials=creds)
 
 
+def is_real_chinese_donghua_ai(title, thumbnail_url):
+    """Gemini ko video ka title aur thumbnail dikha kar check karta hai ki yeh asli Chinese donghua/anime hai ya nahi."""
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key or not thumbnail_url:
+        return True
+
+    try:
+        req = urllib.request.Request(thumbnail_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            img_bytes = resp.read()
+
+        client = genai.Client(api_key=api_key)
+        prompt = (
+            f"Video title: '{title}'\n\n"
+            "Look at the thumbnail image and title. Is this an animated Chinese donghua / anime "
+            "(cultivation, martial arts, fantasy, immortal, action animation)?\n"
+            "Reply ONLY 'YES' if it is animated Chinese donghua/anime.\n"
+            "Reply ONLY 'NO' if it is a real-life vlog, temple/travel video, documentary, real human actors, "
+            "news, podcast, or still-image comic/manhwa panel."
+        )
+        resp = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=[
+                types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                prompt,
+            ],
+        )
+        answer = (resp.text or "").strip().upper()
+        print(f"AI Check [{answer}] -> {title}")
+        return answer.startswith("YES")
+    except Exception as e:
+        print(f"AI check skipped for '{title}': {e}")
+        return False
+
+
 def find_dailymotion_video(query, blocked_ids):
     fallback_queries = [
         query,
-        "donghua cultivation",
+        "donghua",
         "donghua full",
+        "donghua eng sub",
+        "donghua cultivation",
         "chinese anime",
+        "chinese animation",
+        "donghua movie",
         "donghua 2025",
         "donghua 2026",
     ]
 
-    cultivation_words = [
-        "cultivation", "cultivator", "immortal", "sect", "martial",
-        "qi ", "alchemy", "heavenly", "supreme", "emperor", "overpowered",
-        "reincarnat", "spirit", "god", "dragon", "demon", "sword", "king",
-        "master", "legend", "battle", "donghua", "season", "full"
-    ]
     bad_words = [
         "manhwa", "manhua", "manga", "recap", "recapped", "comic",
         "motion comic", "webtoon", "panel", "explained", "summary",
@@ -113,31 +147,38 @@ def find_dailymotion_video(query, blocked_ids):
     ]
 
     for q in fallback_queries:
-        params = urllib.parse.urlencode({
-            "search": q,
-            "fields": "id,title,duration,url",
-            "limit": 50,
-            "longer_than": 1800,  # कम से कम 30 मिनट का वीडियो
-            "sort": "relevance",
-        })
-        api_url = f"https://api.dailymotion.com/videos?{params}"
-        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        for sort_by in ["relevance", "visited"]:
+            params = urllib.parse.urlencode({
+                "search": q,
+                "fields": "id,title,duration,url,thumbnail_url",
+                "limit": 50,
+                "longer_than": 1800,  # कम से कम 30 मिनट का वीडियो
+                "sort": sort_by,
+            })
+            api_url = f"https://api.dailymotion.com/videos?{params}"
+            try:
+                req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except Exception as e:
+                print(f"Search error for '{q}': {e}")
+                continue
 
-        for item in data.get("list", []):
-            vid = item["id"]
-            title_lower = item.get("title", "").lower()
-            duration = int(item.get("duration", 0))
-            if vid in blocked_ids or duration < 1800:
-                continue
-            if any(bad in title_lower for bad in bad_words):
-                continue
-            if not any(tag in title_lower for tag in ["donghua", "chinese anime"]):
-                continue
-            if any(good in title_lower for good in cultivation_words):
-                print(f"Matched using query '{q}': {item['title']}")
-                return vid, item["title"], duration, item["url"]
+            for item in data.get("list", []):
+                vid = item["id"]
+                title = item.get("title", "")
+                title_lower = title.lower()
+                duration = int(item.get("duration", 0))
+                thumb_url = item.get("thumbnail_url", "")
+
+                if vid in blocked_ids or duration < 1800:
+                    continue
+                if any(bad in title_lower for bad in bad_words):
+                    continue
+
+                if is_real_chinese_donghua_ai(title, thumb_url):
+                    print(f"Matched & AI-Verified using '{q}' ({sort_by}): {title}")
+                    return vid, title, duration, item["url"]
 
     return None, None, 0, None
 
@@ -145,7 +186,7 @@ def find_dailymotion_video(query, blocked_ids):
 def download_video_segment(url, out_path, start_sec, end_sec):
     cmd = [
         "yt-dlp",
-        "-f", "bv*+ba/best",  # जो भी सबसे ऊँची क्वालिटी (4K/2K/1080p/720p) उपलब्ध हो वही उठाएगा
+        "-f", "bv*+ba/best",
         "--merge-output-format", "mp4",
         "--ignore-errors",
         "--skip-unavailable-fragments",
@@ -256,7 +297,6 @@ def collect_90min_video(state, query, raw_video_out, global_blocked_ids=None):
 
 
 def create_thumbnail(video_in, thumb_out, series_label, part_num):
-    """वीडियो से 1280x720 का एनिमेटेड फ्रेम निकालकर उस पर साफ़ टाइटल और बैज बनाता है।"""
     cmd = [
         "ffmpeg", "-y",
         "-ss", "00:02:00",
@@ -317,7 +357,6 @@ def create_thumbnail(video_in, thumb_out, series_label, part_num):
 
 
 def generate_story_description(series_label, season_num, part_num, english_text):
-    """Gemini से इसी वीडियो की असली कहानी की 3–4 लाइन की समरी लिखवाकर पूरा YouTube डिस्क्रिप्शन बनाता है।"""
     default_summary = (
         "Step into a world of cultivation, martial arts, and epic immortal battles. "
         "Watch the full uninterrupted Chinese Donghua dubbed cleanly into English."
@@ -575,77 +614,3 @@ def upload_video(youtube, file_path, title, description, thumb_path=None):
         try:
             status, res = req.next_chunk()
             if status:
-                print(f"Uploading... {int(status.progress() * 100)}%")
-        except Exception as e:
-            print(f"Upload hiccup ({e}), retrying in 10s...")
-            time.sleep(10)
-
-    vid_id = res["id"]
-    print(f"Uploaded successfully! Video ID: {vid_id}")
-
-    if thumb_path and os.path.exists(thumb_path):
-        try:
-            youtube.thumbnails().set(
-                videoId=vid_id,
-                media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg"),
-            ).execute()
-            print(f"Thumbnail uploaded successfully for Video ID: {vid_id}")
-        except Exception as e:
-            print(f"Thumbnail upload skipped (channel verification may be needed): {e}")
-
-
-def main():
-    youtube = get_youtube_client()
-    ch = youtube.channels().list(part="snippet", mine=True).execute()
-    ch_name = ch["items"][0]["snippet"]["title"]
-    print(f"Connected to YouTube Channel: '{ch_name}'")
-
-    slot = get_current_slot()
-    print(f"Selected slot: {slot}")
-    print(f"=== Running {slot.capitalize()} Slot ({SLOTS[slot]['label']}) ===")
-
-    progress = load_progress()
-    series_map = progress.setdefault("series_map", {})
-    state = progress[slot]
-    state["part"] = int(state.get("part", 0)) + 1
-
-    raw_video = "raw_part.mp4"
-    dub_audio = "dub_part.mp3"
-    final_video = "final_part.mp4"
-    thumb_path = "thumb_part.jpg"
-
-    global_blocked_ids = set(state.get("done_ids", []))
-    for s_name, s_data in progress.items():
-        if s_name in SLOTS and isinstance(s_data, dict):
-            global_blocked_ids.update(s_data.get("done_ids", []))
-            if s_data.get("video_id"):
-                global_blocked_ids.add(s_data["video_id"])
-
-    collect_90min_video(state, SLOTS[slot]["query"], raw_video, global_blocked_ids)
-
-    series_name = state.get("series_name")
-    season_num = state.get("season", 1)
-    if not series_name and state.get("title"):
-        series_name, season_num = resolve_series_name_and_season(state["title"], series_map)
-        state["series_name"] = series_name
-        state["season"] = season_num
-    series_label = series_name or "Chinese Cultivation Donghua"
-
-    upload_title = f"{series_label} | Part {state['part']} (90 Min Full English Dub)"
-
-    thumb_file = create_thumbnail(raw_video, thumb_path, series_label, state["part"])
-
-    chunk_files = extract_original_audio_chunks(raw_video)
-    english_text = translate_audio_chunks_to_english(chunk_files)
-    upload_desc = generate_story_description(series_label, season_num, state["part"], english_text)
-
-    asyncio.run(text_to_speech(english_text, dub_audio))
-    merge_video_audio(raw_video, dub_audio, final_video)
-    upload_video(youtube, final_video, upload_title, upload_desc, thumb_file)
-
-    series_map[series_label] = season_num
-    save_progress(progress)
-
-
-if __name__ == "__main__":
-    main()
