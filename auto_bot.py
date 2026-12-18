@@ -18,16 +18,16 @@ from googleapiclient.http import MediaFileUpload
 # --- CONFIGURATION ---
 PROGRESS_FILE = "progress.json"
 SINGLE_VIDEO_LIMIT_SEC = 5400  # 1.5 hours (90 minutes) per part
-CHUNK_DURATION_SEC = 600       # 10-minute audio chunks for safe Gemini translation
+CHUNK_DURATION_SEC = 180       # 3-minute audio chunks for clean, loop-free Gemini translation
 
 SLOTS = {
     "morning": {
         "label": "Martial Arts / Cultivation Donghua",
-        "query": "donghua martial arts",
+        "query": "donghua 2025",
     },
     "afternoon": {
         "label": "Action / Power Donghua",
-        "query": "chinese anime donghua",
+        "query": "donghua 2026",
     },
     "evening": {
         "label": "Cultivation / Fantasy Donghua",
@@ -85,7 +85,7 @@ def find_dailymotion_video(query, done_ids):
         "fields": "id,title,duration,url",
         "limit": 50,
         "longer_than": 40,  # कम से कम 40 मिनट (ताकि 45 min का Part 1 न छूटे)
-        "sort": "relevance",
+        "sort": "recent",   # नए (2025/2026) डोंगुआ सबसे पहले उठाने के लिए
     })
     api_url = f"https://api.dailymotion.com/videos?{params}"
     req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
@@ -131,6 +131,7 @@ def find_dailymotion_video(query, done_ids):
 def download_video(url, out_path, start_sec=None, end_sec=None):
     cmd = [
         "yt-dlp",
+        "-f", "bv*+ba/best",  # जो भी सबसे ऊँची क्वालिटी (4K/2K/1080p/720p) उपलब्ध हो वही उठाएगा
         "--merge-output-format", "mp4",
         "--ignore-errors",
         "--skip-unavailable-fragments",
@@ -200,22 +201,15 @@ def resolve_series_name_and_season(raw_title, series_map):
 
 
 def remove_repetition_loop(text):
-    # अगर Gemini किसी एक लाइन या शब्द को बार-बार दोहरा दे तो उसे रोकता है
+    # किसी एक वाक्य ही नहीं, बल्कि बार-बार दोहराए गए पूरे पैराग्राफ़ को भी हटाता है
     sentences = re.split(r'(?<=[.!?])\s+', text.strip())
     cleaned = []
-    repeat_count = 0
-    last_norm = ""
+    seen = set()
     for s in sentences:
         norm = re.sub(r'\W+', '', s.lower())
-        if not norm:
+        if not norm or norm in seen:
             continue
-        if norm == last_norm:
-            repeat_count += 1
-            if repeat_count >= 1:
-                continue
-        else:
-            repeat_count = 0
-            last_norm = norm
+        seen.add(norm)
         cleaned.append(s.strip())
     return " ".join(cleaned)
 
@@ -233,7 +227,7 @@ def translate_audio_chunks_to_english(chunk_files):
         prompt = (
             "Listen carefully to this audio and directly translate everything spoken into natural, clear English. "
             "Keep the exact meaning, flow, and pacing of the original speaker. "
-            "Do NOT repeat the same sentence or phrase in a loop. "
+            "Do NOT repeat the same sentence or dialogue in a loop. "
             "Do NOT invent a new story or add extra commentary or jokes. "
             "Output ONLY the spoken English translation text with no timestamps, speaker labels, or markdown."
         )
@@ -332,14 +326,16 @@ async def text_to_speech(text, out_audio):
 
 
 def merge_video_audio(video_in, audio_in, video_out):
+    # बैकग्राउंड साउंड को एकदम कम (5%) और ऊपर की इंग्लिश आवाज़ को तेज़ और साफ़ (130%) रखेगा
     cmd = [
         "ffmpeg", "-y",
         "-i", video_in,
         "-i", audio_in,
+        "-filter_complex", "[0:a]volume=0.05[bg];[1:a]volume=1.3[fg];[bg][fg]amix=inputs=2:duration=shortest:dropout_transition=2[aout]",
         "-c:v", "copy",
         "-c:a", "aac",
         "-map", "0:v:0",
-        "-map", "1:a:0",
+        "-map", "[aout]",
         "-shortest",
         video_out,
     ]
@@ -356,7 +352,7 @@ def upload_video(youtube, file_path, title, description):
             "categoryId": "24",
         },
         "status": {
-            "privacyStatus": "public",
+            "privacyStatus": "private",
             "selfDeclaredMadeForKids": False,
         },
     }
