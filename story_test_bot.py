@@ -3,6 +3,7 @@ import sys
 import subprocess
 import json
 import re
+import time
 
 # Auto-check: agar numpy missing ho to pehle install kar lo
 try:
@@ -149,10 +150,59 @@ english_script = response.text.strip()
 print(f"Generated Script Word Count: {len(english_script.split())} words (Target: {target_words})")
 print("English Narration Script:\n", english_script)
 
-# 5. Edge-TTS se smooth, natural storytelling voice generate karo
-async def make_tts(text, out_file):
-    communicate = edge_tts.Communicate(text, "en-US-AndrewMultilingualNeural", rate="-2%")
+# 5. Edge-TTS se chhote chunks + retry ke saath voiceover generate karo
+def split_text_chunks(text, max_chars=450):
+    paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
+    chunks = []
+    for p in paragraphs:
+        if len(p) <= max_chars:
+            chunks.append(p)
+        else:
+            sentences = re.split(r'(?<=[.!?])\s+', p)
+            curr = ""
+            for s in sentences:
+                if len(curr) + len(s) + 1 <= max_chars:
+                    curr = (curr + " " + s).strip()
+                else:
+                    if curr:
+                        chunks.append(curr)
+                    curr = s
+            if curr:
+                chunks.append(curr)
+    return chunks
+
+async def make_tts_chunk(text, out_file, voice="en-US-AndrewMultilingualNeural", rate="-2%"):
+    for attempt in range(1, 4):
+        try:
+            communicate = edge_tts.Communicate(text, voice, rate=rate)
+            await communicate.save(out_file)
+            if os.path.exists(out_file) and os.path.getsize(out_file) > 1000:
+                return
+        except Exception as e:
+            print(f"TTS chunk attempt {attempt} failed: {e}")
+            await asyncio.sleep(3)
+    # Fallback voice agar primary voice baar-baar close ho
+    communicate = edge_tts.Communicate(text, "en-US-GuyNeural", rate=rate)
     await communicate.save(out_file)
+
+async def make_tts(text, out_file):
+    chunks = split_text_chunks(text)
+    print(f"Generating voiceover in {len(chunks)} chunks...")
+    part_files = []
+    for i, chunk in enumerate(chunks):
+        part_name = f"tts_part_{i:03d}.mp3"
+        print(f"  Chunk {i+1}/{len(chunks)} ({len(chunk)} chars)...")
+        await make_tts_chunk(chunk, part_name)
+        part_files.append(part_name)
+
+    with open("tts_list.txt", "w", encoding="utf-8") as f:
+        for pf in part_files:
+            f.write(f"file '{pf}'\n")
+
+    subprocess.run([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", "tts_list.txt", "-c", "copy", out_file
+    ], check=True)
 
 print("Generating English voiceover...")
 asyncio.run(make_tts(english_script, "english_dub.mp3"))
