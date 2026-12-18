@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import shutil
 import asyncio
 import urllib.parse
 import subprocess
@@ -124,21 +125,29 @@ def generate_image_pollinations(prompt_text, out_path, seed=42):
         base + f"?width=1280&height=720&model=turbo&seed={seed}&nologo=true",
         base + f"?width=1280&height=720&seed={seed}&nologo=true",
     ]
-    for attempt in range(4):
+    for attempt in range(3):
         for url in urls_to_try:
             try:
-                r = requests.get(url, timeout=90)
+                r = requests.get(url, timeout=60)
                 if r.status_code == 200 and len(r.content) > 15000:
                     with open(out_path, "wb") as f:
                         f.write(r.content)
                     print(f"Saved image: {out_path} ({len(r.content) // 1024} KB)")
-                    time.sleep(3)
+                    time.sleep(2)
                     return True
-                print(f"Image retry {attempt + 1}/4 (status {r.status_code})...")
+                print(f"Image retry {attempt + 1}/3 (status {r.status_code})...")
             except Exception as e:
-                print(f"Image error retry {attempt + 1}/4: {e}")
-            time.sleep(4)
-        time.sleep(8)
+                print(f"Image error retry {attempt + 1}/3: {e}")
+            time.sleep(2)
+        time.sleep(4)
+
+    for prev in range(1, 13):
+        prev_path = f"work/scene_{prev:02d}.jpg"
+        if os.path.exists(prev_path) and os.path.getsize(prev_path) > 15000:
+            shutil.copy(prev_path, out_path)
+            print(f"Fallback: Reused {prev_path} for {out_path} so video finishes!")
+            return True
+
     raise RuntimeError(f"Failed to generate image: {out_path}")
 
 
