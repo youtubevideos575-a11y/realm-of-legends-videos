@@ -38,6 +38,18 @@ else:
 if not os.path.exists(INPUT_VIDEO):
     raise FileNotFoundError("input.mp4 nahi mili! File upload karo ya Google Drive link do.")
 
+# Video ki exact length (duration) nikalo
+probe = subprocess.run([
+    "ffprobe", "-v", "error",
+    "-show_entries", "format=duration",
+    "-of", "default=noprint_wrappers=1:nokey=1",
+    INPUT_VIDEO
+], capture_output=True, text=True, check=True)
+video_duration_sec = float(probe.stdout.strip())
+video_minutes = video_duration_sec / 60.0
+target_words = max(250, int(video_minutes * 140))
+print(f"Video duration: {video_minutes:.2f} minutes ({int(video_duration_sec)}s) | Target narration: ~{target_words} words")
+
 # 2. Video se original audio nikalo
 print("Extracting audio from video...")
 subprocess.run([
@@ -60,21 +72,22 @@ subprocess.run([
     "ffmpeg", "-y", "-i", vocals_path, "-b:a", "64k", "vocals.mp3"
 ], check=True)
 
-# 4. Gemini se teeno reference videos jaisi smooth storytelling script banao
-print("Creating engaging English narration script using Gemini...")
+# 4. Gemini se FULL-LENGTH smooth storytelling script banao
+print("Creating full-length English narration script using Gemini...")
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 audio_file = client.files.upload(file="vocals.mp3")
 
 prompt = (
-    "Listen carefully to this anime/donghua audio and adapt it into a smooth, gripping, "
-    "binge-worthy English storytelling script (combining a snappy hook, clear third-person narration, "
-    "and crisp punchy dialogue where it matters most—like top manhwa/donghua recap channels). "
-    "Follow these exact rules:\n"
+    f"Listen carefully to this entire {video_minutes:.1f}-minute anime/donghua audio from start to finish. "
+    f"Write a COMPLETE, detailed, smooth, binge-worthy English storytelling narration script that matches the full length of the video.\n"
+    f"CRITICAL LENGTH REQUIREMENT: You MUST write approximately {target_words} words (around 135–145 spoken words per minute of video). "
+    f"Do NOT give a short 2-minute summary. Cover EVERY scene, dialogue exchange, reaction, fight beat, system notification, "
+    f"and plot twist in chronological order all the way to the very end of the audio.\n"
+    "Style rules:\n"
     "1. Start immediately with the strongest hook, conflict, or challenge—no boring intros.\n"
     "2. Use short, simple, everyday English sentences that flow smoothly when spoken aloud.\n"
     "3. Keep system notifications, rewards, breakthroughs, and crowd reactions clear and exciting.\n"
-    "4. Cut all filler, awkward pauses, and repetitive lines while keeping the full plot intact.\n"
-    "5. Output ONLY the spoken English narration script—no timestamps, no speaker labels, no stage directions, no extra commentary."
+    "4. Output ONLY the spoken English narration script—no timestamps, no speaker labels, no stage directions, no extra commentary."
 )
 
 GEMINI_MODELS = [
@@ -133,6 +146,7 @@ if response is None:
     raise RuntimeError(f"Saare Gemini models fail ho gaye! Last error: {last_error}")
 
 english_script = response.text.strip()
+print(f"Generated Script Word Count: {len(english_script.split())} words (Target: {target_words})")
 print("English Narration Script:\n", english_script)
 
 # 5. Edge-TTS se smooth, natural storytelling voice generate karo
@@ -180,3 +194,4 @@ media = MediaFileUpload("output_dubbed.mp4", chunksize=-1, resumable=True)
 request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 res = request.execute()
 print(f"Done! Uploaded Video ID: {res.get('id')}")
+
