@@ -4,25 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       video_file:
-        description: "GitHub me upload kiye gaye video ka naam (e.g. input.mp4)"
+        description: 'Local filename (input.mp4) OR Google Drive Share Link'
         required: true
-        default: "input.mp4"
-        type: string
-      video_title:
-        description: "Title for your YouTube video"
-        required: false
-        default: "English Dubbed Manhwa"
-        type: string
-      voice_name:
-        description: "Voice (en-US-ChristopherNeural / en-US-GuyNeural / en-US-AriaNeural)"
-        required: false
-        default: "en-US-ChristopherNeural"
-        type: string
+        default: 'input.mp4'
 
 jobs:
-  dub-and-upload:
+  dub_and_upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,19 +18,19 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
 
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
-      - name: Install dependencies
-        run: pip install --upgrade edge-tts google-genai google-api-python-client google-auth
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install google-genai edge-tts gdown demucs torch torchaudio google-api-python-client google-auth-oauthlib
 
-      - name: Dub Local Video to English & Upload
+      - name: Run Dubbing & Upload Bot
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
-          VIDEO_FILE: ${{ github.event.inputs.video_file }}
-          VIDEO_TITLE: ${{ github.event.inputs.video_title }}
-          VOICE_NAME: ${{ github.event.inputs.voice_name }}
+          VIDEO_SOURCE: ${{ github.event.inputs.video_file }}
         run: python story_test_bot.py
