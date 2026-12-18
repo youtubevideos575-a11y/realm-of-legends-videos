@@ -118,10 +118,11 @@ Reply ONLY in valid JSON with this exact format:
 
 def generate_image_pollinations(prompt_text, out_path, seed=42):
     encoded = urllib.parse.quote(prompt_text, safe="")
+    base = "https:" + "//image.pollinations.ai/prompt/" + encoded
     urls_to_try = [
-        "[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/)" + encoded + f"?width=1280&height=720&model=flux&seed={seed}&nologo=true",
-        "[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/)" + encoded + f"?width=1280&height=720&model=turbo&seed={seed}&nologo=true",
-        "[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/)" + encoded + f"?width=1280&height=720&seed={seed}&nologo=true",
+        base + f"?width=1280&height=720&model=flux&seed={seed}&nologo=true",
+        base + f"?width=1280&height=720&model=turbo&seed={seed}&nologo=true",
+        base + f"?width=1280&height=720&seed={seed}&nologo=true",
     ]
     for attempt in range(4):
         for url in urls_to_try:
