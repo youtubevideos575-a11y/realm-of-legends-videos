@@ -1,22 +1,27 @@
-name: Realm of Legends 5-Min Auto Cultivation Story
+name: Auto English Dub Video & Upload
 
 on:
   workflow_dispatch:
     inputs:
-      language:
-        description: "Narration language"
+      video_url:
+        description: "YouTube or any Video Link"
         required: true
-        type: choice
-        options:
-          - english
-          - hindi
-        default: english
+        type: string
+      video_title:
+        description: "Title for your YouTube video"
+        required: false
+        default: "English Dubbed Manhwa"
+        type: string
+      voice_name:
+        description: "Voice (en-US-ChristopherNeural / en-US-GuyNeural / en-US-AriaNeural)"
+        required: false
+        default: "en-US-ChristopherNeural"
+        type: string
 
 jobs:
-  auto-cultivation-video:
+  dub-and-upload:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,14 +32,16 @@ jobs:
           python-version: "3.11"
 
       - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Install dependencies
-        run: pip install --upgrade edge-tts google-genai google-api-python-client google-auth pillow requests
+        run: pip install --upgrade yt-dlp edge-tts google-genai google-api-python-client google-auth
 
-      - name: Auto-Generate 5-Min Cultivation Video & Upload
+      - name: Download, Dub to English & Upload
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
-          LANGUAGE: ${{ github.event.inputs.language }}
+          VIDEO_URL: ${{ github.event.inputs.video_url }}
+          VIDEO_TITLE: ${{ github.event.inputs.video_title }}
+          VOICE_NAME: ${{ github.event.inputs.voice_name }}
         run: python story_test_bot.py
