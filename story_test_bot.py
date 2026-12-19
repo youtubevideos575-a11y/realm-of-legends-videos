@@ -5,6 +5,7 @@ import json
 import re
 import math
 import time
+import shutil
 
 # Auto-check: agar numpy missing ho to pehle install kar lo
 try:
@@ -79,27 +80,8 @@ def get_duration(file_path):
 video_duration_sec = get_duration(INPUT_VIDEO)
 print(f"Video duration: {video_duration_sec/60.0:.2f} minutes ({int(video_duration_sec)}s)")
 
-# 2. Video se original audio nikalo
-print("Extracting audio from video...")
-subprocess.run([
-    "ffmpeg", "-y", "-i", INPUT_VIDEO,
-    "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
-    "original_audio.wav"
-], check=True)
-
-# 3. Demucs se poori Chinese voice hatao, sirf background music + SFX bachao
-print("Separating vocals and background music using Demucs...")
-subprocess.run([
-    "demucs", "--two-stems=vocals", "original_audio.wav", "-o", "separated"
-], check=True)
-
-bg_music_path = "separated/htdemucs/original_audio/no_vocals.wav"
-
-# 4. Video ko 45-45 second ke chhote clips mein kaat kar Gemini se EXACT subtitle timestamps lo
-CHUNK_SEC = 45
-num_chunks = math.ceil(video_duration_sec / CHUNK_SEC)
+# 2. Gemini setup
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
@@ -147,7 +129,6 @@ def call_gemini_video_json(video_chunk_path, prompt_text):
             print(f"  Model {model_name} failed: {e}")
             last_error = e
 
-    # Auto-detect fallback
     try:
         for m in client.models.list():
             m_name = getattr(m, "name", "")
@@ -187,16 +168,26 @@ async def make_tts(text, out_file, voice=PRIMARY_VOICE, rate="+0%"):
     comm = edge_tts.Communicate(text, FALLBACK_VOICE, rate=rate)
     await comm.save(out_file)
 
-synced_parts = []
-seg_counter = 0
+# 3. PART-PART PROCESSING (Har 45-second ke chunk par alag Demucs + Gemini + TTS)
+# Is se 3-4 ghante ke bade video par bhi RAM nahi bharegi!
+CHUNK_SEC = 45
+num_chunks = math.ceil(video_duration_sec / CHUNK_SEC)
+os.makedirs("final_parts", exist_ok=True)
+final_audio_list = []
 
 for i in range(num_chunks):
     start_t = i * CHUNK_SEC
     dur_t = min(CHUNK_SEC, video_duration_sec - start_t)
-    if dur_t < 2:
+    if dur_t < 1:
         continue
 
-    chunk_video = f"vid_chunk_{i:02d}.mp4"
+    print(f"\n=== Processing Part {i+1}/{num_chunks} [{start_t}s - {int(start_t+dur_t)}s] ===")
+    chunk_video = f"chunk_{i:04d}.mp4"
+    chunk_wav = f"chunk_{i:04d}.wav"
+    sep_dir = f"sep_{i:04d}"
+    part_mixed_audio = f"final_parts/part_{i:04d}.wav"
+
+    # 3a. Chhota 480p video chunk banao (Gemini ke liye)
     subprocess.run([
         "ffmpeg", "-y", "-ss", str(start_t), "-t", str(dur_t),
         "-i", INPUT_VIDEO,
@@ -206,6 +197,21 @@ for i in range(num_chunks):
         chunk_video
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    # 3b. Sirf is 45-second ka audio nikalo aur Demucs chalao (low RAM)
+    subprocess.run([
+        "ffmpeg", "-y", "-ss", str(start_t), "-t", str(dur_t),
+        "-i", INPUT_VIDEO,
+        "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
+        chunk_wav
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    subprocess.run([
+        "demucs", "--two-stems=vocals", chunk_wav, "-o", sep_dir
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    bg_chunk_path = f"{sep_dir}/htdemucs/chunk_{i:04d}/no_vocals.wav"
+
+    # 3c. Gemini se is chunk ke exact subtitle/dialogue timestamps lo
     prompt = (
         f"Watch and listen carefully to this {int(dur_t)}-second anime/donghua video clip (0.0 to {dur_t:.1f}s). "
         f"Translate EVERY spoken dialogue / on-screen subtitle line into {LANG_NAME}.\n"
@@ -221,71 +227,99 @@ for i in range(num_chunks):
         "5. If there is no speech in this clip, return []"
     )
 
-    print(f"Processing chunk {i+1}/{num_chunks} [{start_t}s - {int(start_t+dur_t)}s]...")
     lines = call_gemini_video_json(chunk_video, prompt)
-    if not lines:
-        print("  (No dialogue found in this chunk)")
-        continue
+    chunk_tts_files = []
 
-    for line in lines:
-        text = str(line.get("text", "")).strip()
-        rel_start = max(0.0, float(line.get("start", 0.0)))
-        rel_end = min(dur_t, float(line.get("end", rel_start + 2.0)))
-        if not text or rel_end <= rel_start:
-            continue
+    if lines:
+        for j, line in enumerate(lines):
+            text = str(line.get("text", "")).strip()
+            rel_start = max(0.0, float(line.get("start", 0.0)))
+            rel_end = min(dur_t, float(line.get("end", rel_start + 2.0)))
+            if not text or rel_end <= rel_start:
+                continue
 
-        abs_start = start_t + rel_start
-        slot_len = max(0.5, rel_end - rel_start)
+            slot_len = max(0.5, rel_end - rel_start)
+            raw_mp3 = f"tts_{i:04d}_{j:03d}_raw.mp3"
+            fit_mp3 = f"tts_{i:04d}_{j:03d}_fit.mp3"
 
-        raw_mp3 = f"dub_{seg_counter:04d}_raw.mp3"
-        fit_mp3 = f"dub_{seg_counter:04d}_fit.mp3"
-        seg_counter += 1
+            print(f"  [{start_t+rel_start:.1f}s] {text}")
+            asyncio.run(make_tts(text, raw_mp3))
 
-        print(f"  [{abs_start:.2f}s - {start_t+rel_end:.2f}s] {text}")
-        asyncio.run(make_tts(text, raw_mp3))
+            actual_len = get_duration(raw_mp3)
+            if actual_len > slot_len:
+                speed = min(1.4, actual_len / slot_len)
+                subprocess.run([
+                    "ffmpeg", "-y", "-i", raw_mp3,
+                    "-filter:a", f"atempo={speed:.3f}", fit_mp3
+                ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                os.remove(raw_mp3)
+            else:
+                fit_mp3 = raw_mp3
 
-        actual_len = get_duration(raw_mp3)
-        if actual_len > slot_len:
-            speed = min(1.4, actual_len / slot_len)
-            subprocess.run([
-                "ffmpeg", "-y", "-i", raw_mp3,
-                "-filter:a", f"atempo={speed:.3f}", fit_mp3
-            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            fit_mp3 = raw_mp3
+            chunk_tts_files.append((rel_start, fit_mp3))
 
-        synced_parts.append((abs_start, fit_mp3))
+    # 3d. Is 45s chunk ke background music (0.15) aur TTS ko mix karo
+    if not chunk_tts_files:
+        subprocess.run([
+            "ffmpeg", "-y", "-i", bg_chunk_path,
+            "-filter:a", "volume=0.15",
+            "-ar", "44100", "-ac", "2", part_mixed_audio
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        mix_cmd = ["ffmpeg", "-y", "-i", bg_chunk_path]
+        for _, mp3_file in chunk_tts_files:
+            mix_cmd.extend(["-i", mp3_file])
 
-if not synced_parts:
-    raise RuntimeError("Koi bhi dialogue translate nahi hua!")
+        filter_parts = ["[0:a]volume=0.15[bg]"]
+        mix_inputs = ["[bg]"]
+        for idx, (rel_s, _) in enumerate(chunk_tts_files):
+            delay_ms = int(rel_s * 1000)
+            filter_parts.append(f"[{idx+1}:a]volume=1.5,adelay={delay_ms}|{delay_ms}[v{idx}]")
+            mix_inputs.append(f"[v{idx}]")
 
-# 5. Halka background music (0.15) + Poora Dub (1.5) mix karo (Zero Chinese voice)
-print(f"Mixing {len(synced_parts)} synced {TARGET_LANG.upper()} lines with very low background music...")
-ffmpeg_cmd = ["ffmpeg", "-y", "-i", INPUT_VIDEO, "-i", bg_music_path]
-for _, mp3_file in synced_parts:
-    ffmpeg_cmd.extend(["-i", mp3_file])
+        filter_parts.append(
+            f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0[aout]"
+        )
+        mix_cmd.extend([
+            "-filter_complex", ";".join(filter_parts),
+            "-map", "[aout]", "-ar", "44100", "-ac", "2", part_mixed_audio
+        ])
+        subprocess.run(mix_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-filter_parts = ["[1:a]volume=0.15[bg]"]
-mix_inputs = ["[bg]"]
-for idx, (start_sec, _) in enumerate(synced_parts):
-    input_idx = idx + 2
-    delay_ms = int(start_sec * 1000)
-    filter_parts.append(f"[{input_idx}:a]volume=1.5,adelay={delay_ms}|{delay_ms}[v{idx}]")
-    mix_inputs.append(f"[v{idx}]")
+    final_audio_list.append(part_mixed_audio)
 
-filter_parts.append(
-    f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0[aout]"
-)
+    # 3e. Temp files delete karo taaki disk aur RAM bilkul saaf rahe
+    for _, mp3_file in chunk_tts_files:
+        if os.path.exists(mp3_file):
+            os.remove(mp3_file)
+    for f in (chunk_video, chunk_wav):
+        if os.path.exists(f):
+            os.remove(f)
+    if os.path.exists(sep_dir):
+        shutil.rmtree(sep_dir, ignore_errors=True)
 
-ffmpeg_cmd.extend([
-    "-filter_complex", ";".join(filter_parts),
-    "-map", "0:v", "-map", "[aout]",
-    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+# 4. Saare mixed audio parts ko ek saath jodo (concat) aur original video mein lagao
+print("\nJoining all audio parts together...")
+with open("concat_list.txt", "w") as f:
+    for p in final_audio_list:
+        f.write(f"file '{p}'\n")
+
+subprocess.run([
+    "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+    "-i", "concat_list.txt",
+    "-c:a", "aac", "-b:a", "192k",
+    "final_full_audio.m4a"
+], check=True)
+
+print("Merging final dubbed audio with original video...")
+subprocess.run([
+    "ffmpeg", "-y", "-i", INPUT_VIDEO, "-i", "final_full_audio.m4a",
+    "-map", "0:v", "-map", "1:a",
+    "-c:v", "copy", "-c:a", "copy",
     "output_dubbed.mp4"
-])
-subprocess.run(ffmpeg_cmd, check=True)
+], check=True)
 
-# 6. YouTube par Private upload karo
+# 5. YouTube par Private upload karo
 print("Uploading to YouTube (Private)...")
 token_info = json.loads(os.environ["TOKEN_JSON_2"])
 creds = Credentials.from_authorized_user_info(token_info)
