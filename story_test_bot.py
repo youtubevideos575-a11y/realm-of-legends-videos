@@ -3,6 +3,7 @@ import sys
 import subprocess
 import json
 import re
+import math
 import time
 
 # Auto-check: agar numpy missing ho to pehle install kar lo
@@ -49,8 +50,7 @@ def get_duration(file_path):
     return float(probe.stdout.strip())
 
 video_duration_sec = get_duration(INPUT_VIDEO)
-video_minutes = video_duration_sec / 60.0
-print(f"Video duration: {video_minutes:.2f} minutes ({int(video_duration_sec)}s)")
+print(f"Video duration: {video_duration_sec/60.0:.2f} minutes ({int(video_duration_sec)}s)")
 
 # 2. Video se original audio nikalo
 print("Extracting audio from video...")
@@ -60,44 +60,20 @@ subprocess.run([
     "original_audio.wav"
 ], check=True)
 
-# 3. Demucs se sirf Korean/Chinese voice (vocals) hatao, Background Music + SFX bachao
+# 3. Demucs se poori Chinese voice hatao, sirf background music + SFX bachao
 print("Separating vocals and background music using Demucs...")
 subprocess.run([
     "demucs", "--two-stems=vocals", "original_audio.wav", "-o", "separated"
 ], check=True)
 
 bg_music_path = "separated/htdemucs/original_audio/no_vocals.wav"
-vocals_path = "separated/htdemucs/original_audio/vocals.wav"
 
-# Vocals ko Gemini ke liye chhote mp3 mein convert karo
-subprocess.run([
-    "ffmpeg", "-y", "-i", vocals_path, "-b:a", "64k", "vocals.mp3"
-], check=True)
-
-# 4. Gemini se TIMESTAMPED JSON script banao taaki har scene sync rahe
-print("Creating timestamp-synced English narration script using Gemini...")
+# 4. Video ko 45-45 second ke chhote clips mein kaat kar Gemini se EXACT subtitle timestamps lo
+CHUNK_SEC = 45
+num_chunks = math.ceil(video_duration_sec / CHUNK_SEC)
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-audio_file = client.files.upload(file="vocals.mp3")
-
-prompt = (
-    f"Listen carefully to this entire {video_minutes:.1f}-minute anime/donghua audio ({int(video_duration_sec)} seconds total). "
-    "Break the narration into chronological segments that STRICTLY MATCH the exact timestamps of what is being spoken in each scene.\n"
-    "Return ONLY a valid JSON array (no markdown fences, no extra text). Each object must have:\n"
-    '- "start": number (start time in seconds, e.g. 0.0)\n'
-    '- "end": number (end time in seconds, e.g. 12.5)\n'
-    '- "text": string (smooth, engaging, simple English narration matching that exact scene—no filler, punchy and easy to understand)\n\n'
-    "Rules:\n"
-    "1. Keep each segment around 10 to 25 seconds long so narration stays tightly synced with the visuals.\n"
-    "2. Keep the spoken English concise enough to fit comfortably within (end - start) seconds (about 2.2 words per second).\n"
-    "3. Cover the ENTIRE audio from 0 seconds all the way to the end without skipping major scenes.\n"
-    "4. Output ONLY the raw JSON array."
-)
 
 GEMINI_MODELS = [
-    "gemini-3.5-flash",
-    "gemini-3.5-pro",
-    "gemini-3.0-flash",
-    "gemini-3.0-pro",
     "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
     "gemini-2.0-flash",
@@ -106,148 +82,150 @@ GEMINI_MODELS = [
     "gemini-1.5-pro",
 ]
 
-response = None
-last_error = None
-for model_name in GEMINI_MODELS:
-    try:
-        print(f"Trying model: {model_name}...")
-        response = client.models.generate_content(
-            model=model_name,
-            contents=[audio_file, prompt]
-        )
-        print(f"Success with model: {model_name}")
-        break
-    except Exception as e:
-        print(f"Model {model_name} failed: {e}")
-        last_error = e
+def wait_for_file(uploaded_file):
+    while uploaded_file.state.name == "PROCESSING":
+        time.sleep(2)
+        uploaded_file = client.files.get(name=uploaded_file.name)
+    return uploaded_file
 
-# Auto-detect fallback
-if response is None:
-    print("Trying auto-detected available models...")
-    try:
-        for m in client.models.list():
-            m_name = getattr(m, "name", "")
-            if "gemini" in m_name.lower() and ("flash" in m_name.lower() or "pro" in m_name.lower()):
-                clean_name = m_name.replace("models/", "")
-                if clean_name in GEMINI_MODELS:
-                    continue
+def call_gemini_video_json(video_chunk_path, prompt_text):
+    uploaded = client.files.upload(file=video_chunk_path)
+    uploaded = wait_for_file(uploaded)
+    last_error = None
+    for model_name in GEMINI_MODELS:
+        try:
+            res = client.models.generate_content(
+                model=model_name,
+                contents=[uploaded, prompt_text]
+            )
+            if res and res.text:
+                raw = res.text.strip()
+                raw = re.sub(r"^```(?:json)?\s*", "", raw)
+                raw = re.sub(r"\s*```$", "", raw)
                 try:
-                    print(f"Trying auto-detected model: {clean_name}...")
-                    response = client.models.generate_content(
-                        model=clean_name,
-                        contents=[audio_file, prompt]
-                    )
-                    print(f"Success with auto-detected model: {clean_name}")
-                    break
-                except Exception as e:
-                    print(f"Auto-detected model {clean_name} failed: {e}")
-                    last_error = e
-    except Exception as e:
-        last_error = e
+                    return json.loads(raw)
+                except json.JSONDecodeError:
+                    m = re.search(r"\[.*\]", raw, re.DOTALL)
+                    if m:
+                        return json.loads(m.group(0))
+        except Exception as e:
+            print(f"  Model {model_name} failed: {e}")
+            last_error = e
+    print(f"  Warning: could not parse JSON for chunk. Last error: {last_error}")
+    return []
 
-if response is None:
-    raise RuntimeError(f"Saare Gemini models fail ho gaye! Last error: {last_error}")
-
-raw_text = response.text.strip()
-# Agar markdown ```json ... ``` aa jaye to saaf karo
-raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
-raw_text = re.sub(r"\s*```$", "", raw_text)
-
-try:
-    segments = json.loads(raw_text)
-except json.JSONDecodeError as e:
-    match = re.search(r"\[.*\]", raw_text, re.DOTALL)
-    if match:
-        segments = json.loads(match.group(0))
-    else:
-        raise RuntimeError(f"Gemini ne valid JSON nahi diya: {e}\nOutput:\n{raw_text[:500]}")
-
-print(f"Total synced segments generated: {len(segments)}")
-
-# 5. Har segment ka alag TTS audio banao (retry + fallback voice ke saath)
-async def make_tts_chunk(text, out_file, voice="en-US-AndrewMultilingualNeural", rate="-2%"):
+# Ek hi consistent awaaz (AndrewMultilingualNeural)
+async def make_tts(text, out_file, voice="en-US-AndrewMultilingualNeural", rate="+0%"):
     for attempt in range(1, 4):
         try:
-            communicate = edge_tts.Communicate(text, voice, rate=rate)
-            await communicate.save(out_file)
+            comm = edge_tts.Communicate(text, voice, rate=rate)
+            await comm.save(out_file)
             if os.path.exists(out_file) and os.path.getsize(out_file) > 500:
                 return
         except Exception as e:
             print(f"  TTS attempt {attempt} failed: {e}")
-            await asyncio.sleep(3)
-    communicate = edge_tts.Communicate(text, "en-US-GuyNeural", rate=rate)
-    await communicate.save(out_file)
+            await asyncio.sleep(2)
+    comm = edge_tts.Communicate(text, "en-US-GuyNeural", rate=rate)
+    await comm.save(out_file)
 
-async def generate_all_segments(segs):
-    valid_parts = []
-    for i, seg in enumerate(segs):
-        text = str(seg.get("text", "")).strip()
-        start = max(0.0, float(seg.get("start", 0.0)))
-        end = float(seg.get("end", start + 5.0))
-        if not text or start >= video_duration_sec:
+synced_parts = []
+seg_counter = 0
+
+for i in range(num_chunks):
+    start_t = i * CHUNK_SEC
+    dur_t = min(CHUNK_SEC, video_duration_sec - start_t)
+    if dur_t < 2:
+        continue
+
+    chunk_video = f"vid_chunk_{i:02d}.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-ss", str(start_t), "-t", str(dur_t),
+        "-i", INPUT_VIDEO,
+        "-vf", "scale=-2:480",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
+        "-c:a", "aac", "-b:a", "64k",
+        chunk_video
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    prompt = (
+        f"Watch and listen carefully to this {int(dur_t)}-second anime/donghua video clip (0.0 to {dur_t:.1f}s). "
+        "Translate EVERY spoken dialogue / on-screen subtitle line into concise, smooth, natural English.\n"
+        "Return ONLY a valid JSON array (no markdown fences, no extra text). Each object must have:\n"
+        '- "start": number (exact second the subtitle/speech starts in this clip)\n'
+        '- "end": number (exact second the subtitle/speech ends in this clip)\n'
+        '- "text": string (short, punchy, accurate English translation matching that exact scene)\n\n'
+        "STRICT RULES:\n"
+        "1. Translate ONLY what is actually spoken/shown on screen. NO extra filler, NO moral lessons.\n"
+        "2. Match start and end timestamps precisely to the speech/subtitles in this clip.\n"
+        "3. Keep each English line short enough to be spoken smoothly within (end - start) seconds.\n"
+        "4. If there is no speech in this clip, return []"
+    )
+
+    print(f"Processing chunk {i+1}/{num_chunks} [{start_t}s - {int(start_t+dur_t)}s]...")
+    lines = call_gemini_video_json(chunk_video, prompt)
+    if not lines:
+        print("  (No dialogue found in this chunk)")
+        continue
+
+    for line in lines:
+        text = str(line.get("text", "")).strip()
+        rel_start = max(0.0, float(line.get("start", 0.0)))
+        rel_end = min(dur_t, float(line.get("end", rel_start + 2.0)))
+        if not text or rel_end <= rel_start:
             continue
 
-        raw_mp3 = f"seg_{i:03d}_raw.mp3"
-        print(f"  Segment {i+1}/{len(segs)} [{start:.1f}s - {end:.1f}s]: {text[:50]}...")
-        await make_tts_chunk(text, raw_mp3)
+        abs_start = start_t + rel_start
+        slot_len = max(0.5, rel_end - rel_start)
 
-        # Agar aawaz agle segment se zyada lambi hai to halki speed badha kar fit karo
-        slot_len = max(1.0, (end - start) - 0.15)
+        raw_mp3 = f"dub_{seg_counter:04d}_raw.mp3"
+        fit_mp3 = f"dub_{seg_counter:04d}_fit.mp3"
+        seg_counter += 1
+
+        print(f"  [{abs_start:.2f}s - {start_t+rel_end:.2f}s] {text}")
+        asyncio.run(make_tts(text, raw_mp3))
+
         actual_len = get_duration(raw_mp3)
-        final_mp3 = f"seg_{i:03d}_fit.mp3"
-
         if actual_len > slot_len:
-            speed = min(1.35, actual_len / slot_len)
+            speed = min(1.5, actual_len / slot_len)
             subprocess.run([
                 "ffmpeg", "-y", "-i", raw_mp3,
-                "-filter:a", f"atempo={speed:.3f}",
-                final_mp3
+                "-filter:a", f"atempo={speed:.3f}", fit_mp3
             ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
-            final_mp3 = raw_mp3
+            fit_mp3 = raw_mp3
 
-        valid_parts.append((start, final_mp3))
-    return valid_parts
+        synced_parts.append((abs_start, fit_mp3))
 
-print("Generating synced voiceover segments...")
-parts = asyncio.run(generate_all_segments(segments))
+if not synced_parts:
+    raise RuntimeError("Koi bhi dialogue translate nahi hua!")
 
-if not parts:
-    raise RuntimeError("Koi bhi valid audio segment nahi bana!")
-
-# 6. Har audio segment ko uske exact timestamp (adelay) par video + background music ke saath mix karo
-print(f"Mixing {len(parts)} synced narration segments with low background music...")
+# 5. Halka background music (0.15) + Poora English dub (1.5) mix karo (Zero Chinese voice)
+print(f"Mixing {len(synced_parts)} single-voice synced English lines with very low background music...")
 ffmpeg_cmd = ["ffmpeg", "-y", "-i", INPUT_VIDEO, "-i", bg_music_path]
-for _, mp3_file in parts:
+for _, mp3_file in synced_parts:
     ffmpeg_cmd.extend(["-i", mp3_file])
 
 filter_parts = ["[1:a]volume=0.15[bg]"]
 mix_inputs = ["[bg]"]
-
-for idx, (start_sec, _) in enumerate(parts):
+for idx, (start_sec, _) in enumerate(synced_parts):
     input_idx = idx + 2
     delay_ms = int(start_sec * 1000)
-    label = f"v{idx}"
-    filter_parts.append(f"[{input_idx}:a]volume=1.45,adelay={delay_ms}|{delay_ms}[{label}]")
-    mix_inputs.append(f"[{label}]")
+    filter_parts.append(f"[{input_idx}:a]volume=1.5,adelay={delay_ms}|{delay_ms}[v{idx}]")
+    mix_inputs.append(f"[v{idx}]")
 
-total_inputs = len(mix_inputs)
 filter_parts.append(
-    f"{''.join(mix_inputs)}amix=inputs={total_inputs}:duration=first:dropout_transition=0:normalize=0[aout]"
+    f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0[aout]"
 )
 
 ffmpeg_cmd.extend([
     "-filter_complex", ";".join(filter_parts),
-    "-map", "0:v",
-    "-map", "[aout]",
-    "-c:v", "copy",
-    "-c:a", "aac", "-b:a", "192k",
+    "-map", "0:v", "-map", "[aout]",
+    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
     "output_dubbed.mp4"
 ])
-
 subprocess.run(ffmpeg_cmd, check=True)
 
-# 7. YouTube par Private upload karo (TOKEN_JSON_2 use karke)
+# 6. YouTube par Private upload karo
 print("Uploading to YouTube (Private)...")
 token_info = json.loads(os.environ["TOKEN_JSON_2"])
 creds = Credentials.from_authorized_user_info(token_info)
@@ -255,8 +233,8 @@ youtube = build("youtube", "v3", credentials=creds)
 
 body = {
     "snippet": {
-        "title": "English Explained Donghua (Synced)",
-        "description": "Timestamp-synced smooth English narration with low background music.\n#Donghua #Manhwa #EnglishRecap #Anime",
+        "title": "English Dubbed Donghua",
+        "description": "Single-voice synced English translation with very low background music.\n#Donghua #Manhwa #EnglishDub #Anime",
         "categoryId": "1"
     },
     "status": {
@@ -268,3 +246,4 @@ media = MediaFileUpload("output_dubbed.mp4", chunksize=-1, resumable=True)
 request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 res = request.execute()
 print(f"Done! Uploaded Video ID: {res.get('id')}")
+
