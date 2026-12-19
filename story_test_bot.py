@@ -256,7 +256,7 @@ for i in range(num_chunks):
     if os.path.exists(chunk_video):
         os.remove(chunk_video)
 
-# 4. Saare audio parts ko jodo aur original video mein lagao
+# 4. Saare audio parts ko jodo aur purani bhari WAV files TURANT delete karo (Disk space bachane ke liye)
 print("\nJoining all audio parts together...")
 with open("concat_list.txt", "w") as f:
     for p in final_audio_list:
@@ -269,11 +269,18 @@ subprocess.run([
     "final_full_audio.m4a"
 ], check=True)
 
+# Turant disk khali karo taaki output_dubbed.mp4 banate waqt space full na ho
+if os.path.exists("final_parts"):
+    shutil.rmtree("final_parts", ignore_errors=True)
+if os.path.exists("concat_list.txt"):
+    os.remove("concat_list.txt")
+
 print("Merging final dubbed audio with original video...")
 subprocess.run([
     "ffmpeg", "-y", "-i", INPUT_VIDEO, "-i", "final_full_audio.m4a",
     "-map", "0:v", "-map", "1:a",
     "-c:v", "copy", "-c:a", "copy",
+    "-movflags", "+faststart",
     "output_dubbed.mp4"
 ], check=True)
 
