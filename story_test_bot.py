@@ -6,14 +6,6 @@ import re
 import math
 import time
 import shutil
-
-# Auto-check: agar numpy missing ho to pehle install kar lo
-try:
-    import numpy
-except ImportError:
-    print("numpy missing hai, install kar raha hoon...")
-    subprocess.run([sys.executable, "-m", "pip", "install", "numpy"], check=True)
-
 import gdown
 import edge_tts
 import asyncio
@@ -39,26 +31,25 @@ if TARGET_LANG == "hi":
         "Keep common English/anime words naturally in Devanagari or English as spoken (e.g., सिस्टम, पावर, लेवल, बॉस, सेक्ट, मास्टर, मिशन, अटैक, भाई, यार)."
     )
     VIDEO_TITLE = "Hindi Dubbed Donghua"
-    VIDEO_DESC = "Easy spoken Hindi dub with very low background music.\n#Donghua #HindiDub #AnimeHindi #Manhwa"
+    VIDEO_DESC = "Easy spoken Hindi dub with low background music.\n#Donghua #HindiDub #AnimeHindi #Manhwa"
 else:
     PRIMARY_VOICE = "en-US-AndrewMultilingualNeural"
     FALLBACK_VOICE = "en-US-GuyNeural"
     LANG_NAME = "concise, smooth, natural spoken English"
     VIDEO_TITLE = "English Dubbed Donghua"
-    VIDEO_DESC = "Exact scene-synced English dub with very low background music.\n#Donghua #Manhwa #EnglishDub #Anime"
+    VIDEO_DESC = "Exact scene-synced English dub with low background music.\n#Donghua #Manhwa #EnglishDub #Anime"
 
 print(f"Selected Language: {TARGET_LANG.upper()} | Voice: {PRIMARY_VOICE}")
 
-# 1. Input video handling (Local input.mp4 ya Google Drive link)
+# 1. Input video handling
 video_source = os.environ.get("VIDEO_SOURCE", "input.mp4").strip()
 INPUT_VIDEO = "input.mp4"
 
 if video_source.startswith("http"):
-    print(f"Downloading large video from Google Drive: {video_source}")
+    print(f"Downloading video from Google Drive: {video_source}")
     match = re.search(r"/d/([a-zA-Z0-9_-]+)", video_source)
     if match:
-        file_id = match.group(1)
-        gdown.download(id=file_id, output=INPUT_VIDEO, quiet=False)
+        gdown.download(id=match.group(1), output=INPUT_VIDEO, quiet=False)
     else:
         gdown.download(video_source, INPUT_VIDEO, quiet=False)
 else:
@@ -85,9 +76,6 @@ client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
-    "gemini-3.5-pro",
-    "gemini-3.0-flash",
-    "gemini-3.0-pro",
     "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
 ]
@@ -129,48 +117,28 @@ def call_gemini_video_json(video_chunk_path, prompt_text):
             print(f"  Model {model_name} failed: {e}")
             last_error = e
 
-    try:
-        for m in client.models.list():
-            m_name = getattr(m, "name", "")
-            if "gemini" in m_name.lower() and ("flash" in m_name.lower() or "pro" in m_name.lower()):
-                clean_name = m_name.replace("models/", "")
-                if clean_name in GEMINI_MODELS:
-                    continue
-                try:
-                    print(f"  Trying auto-detected model: {clean_name}...")
-                    res = client.models.generate_content(
-                        model=clean_name,
-                        contents=[uploaded, prompt_text]
-                    )
-                    if res and res.text:
-                        parsed = parse_json_response(res.text)
-                        if parsed is not None:
-                            return parsed
-                except Exception as e:
-                    print(f"  Auto-detected model {clean_name} failed: {e}")
-                    last_error = e
-    except Exception as e:
-        last_error = e
-
     print(f"  Warning: could not parse JSON for chunk. Last error: {last_error}")
     return []
 
 async def make_tts(text, out_file, voice=PRIMARY_VOICE, rate="+0%"):
-    for attempt in range(1, 4):
+    for attempt in range(1, 3):
         try:
             comm = edge_tts.Communicate(text, voice, rate=rate)
             await comm.save(out_file)
-            if os.path.exists(out_file) and os.path.getsize(out_file) > 500:
-                return
+            if os.path.exists(out_file) and os.path.getsize(out_file) > 400:
+                return True
         except Exception as e:
-            print(f"  TTS attempt {attempt} failed: {e}")
-            await asyncio.sleep(2)
-    comm = edge_tts.Communicate(text, FALLBACK_VOICE, rate=rate)
-    await comm.save(out_file)
+            print(f"  TTS retry {attempt}: {e}")
+            await asyncio.sleep(1.5)
+    try:
+        comm = edge_tts.Communicate(text, FALLBACK_VOICE, rate=rate)
+        await comm.save(out_file)
+        return os.path.exists(out_file) and os.path.getsize(out_file) > 400
+    except Exception:
+        return False
 
-# 3. PART-PART PROCESSING (Har 45-second ke chunk par alag Demucs + Gemini + TTS)
-# Is se 3-4 ghante ke bade video par bhi RAM nahi bharegi!
-CHUNK_SEC = 45
+# 3. FAST PART-PART PROCESSING (180s chunks + NO slow Demucs!)
+CHUNK_SEC = 180  # 3 minute ke chunks -> 3.5 ghante ke sirf ~68 parts
 num_chunks = math.ceil(video_duration_sec / CHUNK_SEC)
 os.makedirs("final_parts", exist_ok=True)
 final_audio_list = []
@@ -181,37 +149,30 @@ for i in range(num_chunks):
     if dur_t < 1:
         continue
 
-    print(f"\n=== Processing Part {i+1}/{num_chunks} [{start_t}s - {int(start_t+dur_t)}s] ===")
+    print(f"\n=== Processing Fast Part {i+1}/{num_chunks} [{int(start_t)}s - {int(start_t+dur_t)}s] ===")
     chunk_video = f"chunk_{i:04d}.mp4"
-    chunk_wav = f"chunk_{i:04d}.wav"
-    sep_dir = f"sep_{i:04d}"
+    bg_chunk_path = f"bg_{i:04d}.wav"
     part_mixed_audio = f"final_parts/part_{i:04d}.wav"
 
-    # 3a. Chhota 480p video chunk banao (Gemini ke liye)
+    # 3a. Chhota 360p fast video chunk Gemini ke liye
     subprocess.run([
         "ffmpeg", "-y", "-ss", str(start_t), "-t", str(dur_t),
         "-i", INPUT_VIDEO,
-        "-vf", "scale=-2:480",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
-        "-c:a", "aac", "-b:a", "64k",
+        "-vf", "scale=-2:360",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "35",
+        "-c:a", "aac", "-b:a", "48k",
         chunk_video
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    # 3b. Sirf is 45-second ka audio nikalo aur Demucs chalao (low RAM)
+    # 3b. Demucs ke bajay FFmpeg se instant light background audio (100x faster)
     subprocess.run([
         "ffmpeg", "-y", "-ss", str(start_t), "-t", str(dur_t),
         "-i", INPUT_VIDEO,
-        "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
-        chunk_wav
+        "-vn", "-filter:a", "volume=0.08",
+        "-ar", "44100", "-ac", "2", bg_chunk_path
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    subprocess.run([
-        "demucs", "--two-stems=vocals", chunk_wav, "-o", sep_dir
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    bg_chunk_path = f"{sep_dir}/htdemucs/chunk_{i:04d}/no_vocals.wav"
-
-    # 3c. Gemini se is chunk ke exact subtitle/dialogue timestamps lo
+    # 3c. Gemini se timestamps aur dialogues lo
     prompt = (
         f"Watch and listen carefully to this {int(dur_t)}-second anime/donghua video clip (0.0 to {dur_t:.1f}s). "
         f"Translate EVERY spoken dialogue / on-screen subtitle line into {LANG_NAME}.\n"
@@ -220,11 +181,11 @@ for i in range(num_chunks):
         '- "end": number (exact second the subtitle/speech ends in this clip)\n'
         '- "text": string (short, easy, natural everyday spoken line matching that exact scene)\n\n'
         "STRICT RULES:\n"
-        "1. Translate ONLY what is actually spoken/shown on screen. NO extra filler, NO moral lessons.\n"
-        "2. Match start and end timestamps precisely to the speech/subtitles in this clip.\n"
-        "3. Keep each line short enough to be spoken smoothly within (end - start) seconds.\n"
-        "4. If Hindi is requested, write ONLY simple everyday bolchal Hindi in Devanagari (NO shuddh/heavy bookish Hindi).\n"
-        "5. If there is no speech in this clip, return []"
+        "1. Translate ONLY what is actually spoken/shown. NO filler.\n"
+        "2. Keep each line short enough to be spoken smoothly within (end - start) seconds.\n"
+        "3. Combine very quick consecutive phrases of the same speaker into 1 sentence to reduce line count.\n"
+        "4. If Hindi is requested, write ONLY simple everyday bolchal Hindi in Devanagari.\n"
+        "5. If there is no speech, return []"
     )
 
     lines = call_gemini_video_json(chunk_video, prompt)
@@ -242,8 +203,10 @@ for i in range(num_chunks):
             raw_mp3 = f"tts_{i:04d}_{j:03d}_raw.mp3"
             fit_mp3 = f"tts_{i:04d}_{j:03d}_fit.mp3"
 
-            print(f"  [{start_t+rel_start:.1f}s] {text}")
-            asyncio.run(make_tts(text, raw_mp3))
+            print(f"  [{int(start_t+rel_start)}s] {text}")
+            ok = asyncio.run(make_tts(text, raw_mp3))
+            if not ok:
+                continue
 
             actual_len = get_duration(raw_mp3)
             if actual_len > slot_len:
@@ -258,19 +221,15 @@ for i in range(num_chunks):
 
             chunk_tts_files.append((rel_start, fit_mp3))
 
-    # 3d. Is 45s chunk ke background music (0.15) aur TTS ko mix karo
+    # 3d. Background + TTS mix karo
     if not chunk_tts_files:
-        subprocess.run([
-            "ffmpeg", "-y", "-i", bg_chunk_path,
-            "-filter:a", "volume=0.15",
-            "-ar", "44100", "-ac", "2", part_mixed_audio
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        shutil.move(bg_chunk_path, part_mixed_audio)
     else:
         mix_cmd = ["ffmpeg", "-y", "-i", bg_chunk_path]
         for _, mp3_file in chunk_tts_files:
             mix_cmd.extend(["-i", mp3_file])
 
-        filter_parts = ["[0:a]volume=0.15[bg]"]
+        filter_parts = ["[0:a]anull[bg]"]
         mix_inputs = ["[bg]"]
         for idx, (rel_s, _) in enumerate(chunk_tts_files):
             delay_ms = int(rel_s * 1000)
@@ -285,20 +244,19 @@ for i in range(num_chunks):
             "-map", "[aout]", "-ar", "44100", "-ac", "2", part_mixed_audio
         ])
         subprocess.run(mix_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.path.exists(bg_chunk_path):
+            os.remove(bg_chunk_path)
 
     final_audio_list.append(part_mixed_audio)
 
-    # 3e. Temp files delete karo taaki disk aur RAM bilkul saaf rahe
+    # Temp files cleanup
     for _, mp3_file in chunk_tts_files:
         if os.path.exists(mp3_file):
             os.remove(mp3_file)
-    for f in (chunk_video, chunk_wav):
-        if os.path.exists(f):
-            os.remove(f)
-    if os.path.exists(sep_dir):
-        shutil.rmtree(sep_dir, ignore_errors=True)
+    if os.path.exists(chunk_video):
+        os.remove(chunk_video)
 
-# 4. Saare mixed audio parts ko ek saath jodo (concat) aur original video mein lagao
+# 4. Saare audio parts ko jodo aur original video mein lagao
 print("\nJoining all audio parts together...")
 with open("concat_list.txt", "w") as f:
     for p in final_audio_list:
