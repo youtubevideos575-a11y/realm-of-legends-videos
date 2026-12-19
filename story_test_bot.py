@@ -22,19 +22,23 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
 # ==========================================
-# LANGUAGE OPTION: "en" (English) ya "hi" (Hindi)
-# GitHub Workflow input se TARGET_LANG le lo, warna default "hi" ya "en" yahan badal sakte ho
+# LANGUAGE OPTION: "hi" (Aasan Bolchal ki Hindi) ya "en" (English)
 # ==========================================
 TARGET_LANG = os.environ.get("TARGET_LANG", "hi").strip().lower()
 if TARGET_LANG not in ("en", "hi"):
-    TARGET_LANG = "en"
+    TARGET_LANG = "hi"
 
 if TARGET_LANG == "hi":
     PRIMARY_VOICE = "hi-IN-MadhurNeural"
     FALLBACK_VOICE = "hi-IN-SwaraNeural"
-    LANG_NAME = "natural, simple spoken Hindi (Devanagari script)"
+    LANG_NAME = (
+        "very easy, everyday spoken Hindi (Hinglish-style in Devanagari script) that normal Indian youth speak in daily life. "
+        "STRICTLY AVOID pure/shuddh or bookish Hindi words (do NOT use words like 'क्षमा', 'प्रतीक्षा', 'अत्यधिक', 'परंतु', 'किंतु', 'शीघ्र', 'संपन्न', 'विस्मय', 'आक्रमण'). "
+        "Instead use simple everyday words like 'माफ़ करना', 'रुकना', 'बहुत ज़्यादा', 'लेकिन', 'जल्दी', 'ख़त्म', 'हैरान', 'हमला'. "
+        "Keep common English/anime words naturally in Devanagari or English as spoken (e.g., सिस्टम, पावर, लेवल, बॉस, सेक्ट, मास्टर, मिशन, अटैक, भाई, यार)."
+    )
     VIDEO_TITLE = "Hindi Dubbed Donghua"
-    VIDEO_DESC = "Exact scene-synced Hindi dub with very low background music.\n#Donghua #HindiDub #AnimeHindi #Manhwa"
+    VIDEO_DESC = "Easy spoken Hindi dub with very low background music.\n#Donghua #HindiDub #AnimeHindi #Manhwa"
 else:
     PRIMARY_VOICE = "en-US-AndrewMultilingualNeural"
     FALLBACK_VOICE = "en-US-GuyNeural"
@@ -208,12 +212,12 @@ for i in range(num_chunks):
         "Return ONLY a valid JSON array (no markdown fences, no extra text). Each object must have:\n"
         '- "start": number (exact second the subtitle/speech starts in this clip)\n'
         '- "end": number (exact second the subtitle/speech ends in this clip)\n'
-        '- "text": string (short, punchy, accurate translation matching that exact scene)\n\n'
+        '- "text": string (short, easy, natural everyday spoken line matching that exact scene)\n\n'
         "STRICT RULES:\n"
         "1. Translate ONLY what is actually spoken/shown on screen. NO extra filler, NO moral lessons.\n"
         "2. Match start and end timestamps precisely to the speech/subtitles in this clip.\n"
         "3. Keep each line short enough to be spoken smoothly within (end - start) seconds.\n"
-        "4. Spell cultivation terms and character names cleanly and consistently (e.g., use 'sect' properly, never misspell it).\n"
+        "4. If Hindi is requested, write ONLY simple everyday bolchal Hindi in Devanagari (NO shuddh/heavy bookish Hindi).\n"
         "5. If there is no speech in this clip, return []"
     )
 
@@ -302,4 +306,3 @@ media = MediaFileUpload("output_dubbed.mp4", chunksize=-1, resumable=True)
 request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 res = request.execute()
 print(f"Done! Uploaded Video ID: {res.get('id')}")
-
