@@ -39,17 +39,18 @@ else:
 if not os.path.exists(INPUT_VIDEO):
     raise FileNotFoundError("input.mp4 nahi mili! File upload karo ya Google Drive link do.")
 
-# Video ki exact length (duration) nikalo
-probe = subprocess.run([
-    "ffprobe", "-v", "error",
-    "-show_entries", "format=duration",
-    "-of", "default=noprint_wrappers=1:nokey=1",
-    INPUT_VIDEO
-], capture_output=True, text=True, check=True)
-video_duration_sec = float(probe.stdout.strip())
+def get_duration(file_path):
+    probe = subprocess.run([
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        file_path
+    ], capture_output=True, text=True, check=True)
+    return float(probe.stdout.strip())
+
+video_duration_sec = get_duration(INPUT_VIDEO)
 video_minutes = video_duration_sec / 60.0
-target_words = max(250, int(video_minutes * 140))
-print(f"Video duration: {video_minutes:.2f} minutes ({int(video_duration_sec)}s) | Target narration: ~{target_words} words")
+print(f"Video duration: {video_minutes:.2f} minutes ({int(video_duration_sec)}s)")
 
 # 2. Video se original audio nikalo
 print("Extracting audio from video...")
@@ -73,22 +74,23 @@ subprocess.run([
     "ffmpeg", "-y", "-i", vocals_path, "-b:a", "64k", "vocals.mp3"
 ], check=True)
 
-# 4. Gemini se FULL-LENGTH smooth storytelling script banao
-print("Creating full-length English narration script using Gemini...")
+# 4. Gemini se TIMESTAMPED JSON script banao taaki har scene sync rahe
+print("Creating timestamp-synced English narration script using Gemini...")
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 audio_file = client.files.upload(file="vocals.mp3")
 
 prompt = (
-    f"Listen carefully to this entire {video_minutes:.1f}-minute anime/donghua audio from start to finish. "
-    f"Write a COMPLETE, detailed, smooth, binge-worthy English storytelling narration script that matches the full length of the video.\n"
-    f"CRITICAL LENGTH REQUIREMENT: You MUST write approximately {target_words} words (around 135–145 spoken words per minute of video). "
-    f"Do NOT give a short 2-minute summary. Cover EVERY scene, dialogue exchange, reaction, fight beat, system notification, "
-    f"and plot twist in chronological order all the way to the very end of the audio.\n"
-    "Style rules:\n"
-    "1. Start immediately with the strongest hook, conflict, or challenge—no boring intros.\n"
-    "2. Use short, simple, everyday English sentences that flow smoothly when spoken aloud.\n"
-    "3. Keep system notifications, rewards, breakthroughs, and crowd reactions clear and exciting.\n"
-    "4. Output ONLY the spoken English narration script—no timestamps, no speaker labels, no stage directions, no extra commentary."
+    f"Listen carefully to this entire {video_minutes:.1f}-minute anime/donghua audio ({int(video_duration_sec)} seconds total). "
+    "Break the narration into chronological segments that STRICTLY MATCH the exact timestamps of what is being spoken in each scene.\n"
+    "Return ONLY a valid JSON array (no markdown fences, no extra text). Each object must have:\n"
+    '- "start": number (start time in seconds, e.g. 0.0)\n'
+    '- "end": number (end time in seconds, e.g. 12.5)\n'
+    '- "text": string (smooth, engaging, simple English narration matching that exact scene—no filler, punchy and easy to understand)\n\n'
+    "Rules:\n"
+    "1. Keep each segment around 10 to 25 seconds long so narration stays tightly synced with the visuals.\n"
+    "2. Keep the spoken English concise enough to fit comfortably within (end - start) seconds (about 2.2 words per second).\n"
+    "3. Cover the ENTIRE audio from 0 seconds all the way to the end without skipping major scenes.\n"
+    "4. Output ONLY the raw JSON array."
 )
 
 GEMINI_MODELS = [
@@ -146,82 +148,104 @@ if response is None:
 if response is None:
     raise RuntimeError(f"Saare Gemini models fail ho gaye! Last error: {last_error}")
 
-english_script = response.text.strip()
-print(f"Generated Script Word Count: {len(english_script.split())} words (Target: {target_words})")
-print("English Narration Script:\n", english_script)
+raw_text = response.text.strip()
+# Agar markdown ```json ... ``` aa jaye to saaf karo
+raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
+raw_text = re.sub(r"\s*```$", "", raw_text)
 
-# 5. Edge-TTS se chhote chunks + retry ke saath voiceover generate karo
-def split_text_chunks(text, max_chars=450):
-    paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
-    chunks = []
-    for p in paragraphs:
-        if len(p) <= max_chars:
-            chunks.append(p)
-        else:
-            sentences = re.split(r'(?<=[.!?])\s+', p)
-            curr = ""
-            for s in sentences:
-                if len(curr) + len(s) + 1 <= max_chars:
-                    curr = (curr + " " + s).strip()
-                else:
-                    if curr:
-                        chunks.append(curr)
-                    curr = s
-            if curr:
-                chunks.append(curr)
-    return chunks
+try:
+    segments = json.loads(raw_text)
+except json.JSONDecodeError as e:
+    match = re.search(r"\[.*\]", raw_text, re.DOTALL)
+    if match:
+        segments = json.loads(match.group(0))
+    else:
+        raise RuntimeError(f"Gemini ne valid JSON nahi diya: {e}\nOutput:\n{raw_text[:500]}")
 
+print(f"Total synced segments generated: {len(segments)}")
+
+# 5. Har segment ka alag TTS audio banao (retry + fallback voice ke saath)
 async def make_tts_chunk(text, out_file, voice="en-US-AndrewMultilingualNeural", rate="-2%"):
     for attempt in range(1, 4):
         try:
             communicate = edge_tts.Communicate(text, voice, rate=rate)
             await communicate.save(out_file)
-            if os.path.exists(out_file) and os.path.getsize(out_file) > 1000:
+            if os.path.exists(out_file) and os.path.getsize(out_file) > 500:
                 return
         except Exception as e:
-            print(f"TTS chunk attempt {attempt} failed: {e}")
+            print(f"  TTS attempt {attempt} failed: {e}")
             await asyncio.sleep(3)
-    # Fallback voice agar primary voice baar-baar close ho
     communicate = edge_tts.Communicate(text, "en-US-GuyNeural", rate=rate)
     await communicate.save(out_file)
 
-async def make_tts(text, out_file):
-    chunks = split_text_chunks(text)
-    print(f"Generating voiceover in {len(chunks)} chunks...")
-    part_files = []
-    for i, chunk in enumerate(chunks):
-        part_name = f"tts_part_{i:03d}.mp3"
-        print(f"  Chunk {i+1}/{len(chunks)} ({len(chunk)} chars)...")
-        await make_tts_chunk(chunk, part_name)
-        part_files.append(part_name)
+async def generate_all_segments(segs):
+    valid_parts = []
+    for i, seg in enumerate(segs):
+        text = str(seg.get("text", "")).strip()
+        start = max(0.0, float(seg.get("start", 0.0)))
+        end = float(seg.get("end", start + 5.0))
+        if not text or start >= video_duration_sec:
+            continue
 
-    with open("tts_list.txt", "w", encoding="utf-8") as f:
-        for pf in part_files:
-            f.write(f"file '{pf}'\n")
+        raw_mp3 = f"seg_{i:03d}_raw.mp3"
+        print(f"  Segment {i+1}/{len(segs)} [{start:.1f}s - {end:.1f}s]: {text[:50]}...")
+        await make_tts_chunk(text, raw_mp3)
 
-    subprocess.run([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-        "-i", "tts_list.txt", "-c", "copy", out_file
-    ], check=True)
+        # Agar aawaz agle segment se zyada lambi hai to halki speed badha kar fit karo
+        slot_len = max(1.0, (end - start) - 0.15)
+        actual_len = get_duration(raw_mp3)
+        final_mp3 = f"seg_{i:03d}_fit.mp3"
 
-print("Generating English voiceover...")
-asyncio.run(make_tts(english_script, "english_dub.mp3"))
+        if actual_len > slot_len:
+            speed = min(1.35, actual_len / slot_len)
+            subprocess.run([
+                "ffmpeg", "-y", "-i", raw_mp3,
+                "-filter:a", f"atempo={speed:.3f}",
+                final_mp3
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            final_mp3 = raw_mp3
 
-# 6. Halka background music (0.15) + Saaf English narration (1.45) mix karo
-print("Merging English narration + low background music into video...")
-subprocess.run([
-    "ffmpeg", "-y",
-    "-i", INPUT_VIDEO,
-    "-i", bg_music_path,
-    "-i", "english_dub.mp3",
-    "-filter_complex",
-    "[1:a]volume=0.15[bg];[2:a]volume=1.45[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+        valid_parts.append((start, final_mp3))
+    return valid_parts
+
+print("Generating synced voiceover segments...")
+parts = asyncio.run(generate_all_segments(segments))
+
+if not parts:
+    raise RuntimeError("Koi bhi valid audio segment nahi bana!")
+
+# 6. Har audio segment ko uske exact timestamp (adelay) par video + background music ke saath mix karo
+print(f"Mixing {len(parts)} synced narration segments with low background music...")
+ffmpeg_cmd = ["ffmpeg", "-y", "-i", INPUT_VIDEO, "-i", bg_music_path]
+for _, mp3_file in parts:
+    ffmpeg_cmd.extend(["-i", mp3_file])
+
+filter_parts = ["[1:a]volume=0.15[bg]"]
+mix_inputs = ["[bg]"]
+
+for idx, (start_sec, _) in enumerate(parts):
+    input_idx = idx + 2
+    delay_ms = int(start_sec * 1000)
+    label = f"v{idx}"
+    filter_parts.append(f"[{input_idx}:a]volume=1.45,adelay={delay_ms}|{delay_ms}[{label}]")
+    mix_inputs.append(f"[{label}]")
+
+total_inputs = len(mix_inputs)
+filter_parts.append(
+    f"{''.join(mix_inputs)}amix=inputs={total_inputs}:duration=first:dropout_transition=0:normalize=0[aout]"
+)
+
+ffmpeg_cmd.extend([
+    "-filter_complex", ";".join(filter_parts),
     "-map", "0:v",
     "-map", "[aout]",
     "-c:v", "copy",
     "-c:a", "aac", "-b:a", "192k",
     "output_dubbed.mp4"
-], check=True)
+])
+
+subprocess.run(ffmpeg_cmd, check=True)
 
 # 7. YouTube par Private upload karo (TOKEN_JSON_2 use karke)
 print("Uploading to YouTube (Private)...")
@@ -231,8 +255,8 @@ youtube = build("youtube", "v3", credentials=creds)
 
 body = {
     "snippet": {
-        "title": "English Explained Donghua",
-        "description": "Smooth English narration with background music.\n#Donghua #Manhwa #EnglishRecap #Anime",
+        "title": "English Explained Donghua (Synced)",
+        "description": "Timestamp-synced smooth English narration with low background music.\n#Donghua #Manhwa #EnglishRecap #Anime",
         "categoryId": "1"
     },
     "status": {
@@ -244,4 +268,3 @@ media = MediaFileUpload("output_dubbed.mp4", chunksize=-1, resumable=True)
 request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 res = request.execute()
 print(f"Done! Uploaded Video ID: {res.get('id')}")
-
