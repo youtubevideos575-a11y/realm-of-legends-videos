@@ -74,12 +74,13 @@ num_chunks = math.ceil(video_duration_sec / CHUNK_SEC)
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
 GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.5-pro",
+    "gemini-3.0-flash",
+    "gemini-3.0-pro",
     "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-flash",
-    "gemini-1.5-pro",
 ]
 
 def wait_for_file(uploaded_file):
@@ -88,10 +89,24 @@ def wait_for_file(uploaded_file):
         uploaded_file = client.files.get(name=uploaded_file.name)
     return uploaded_file
 
+def parse_json_response(text):
+    raw = text.strip()
+    raw = re.sub(r"^```(?:json)?\s*", "", raw)
+    raw = re.sub(r"\s*```$", "", raw)
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        m = re.search(r"\[.*\]", raw, re.DOTALL)
+        if m:
+            return json.loads(m.group(0))
+    return None
+
 def call_gemini_video_json(video_chunk_path, prompt_text):
     uploaded = client.files.upload(file=video_chunk_path)
     uploaded = wait_for_file(uploaded)
     last_error = None
+
+    # Pehle list ke models try karo (3.5 aur 3.0 sabse upar)
     for model_name in GEMINI_MODELS:
         try:
             res = client.models.generate_content(
@@ -99,18 +114,37 @@ def call_gemini_video_json(video_chunk_path, prompt_text):
                 contents=[uploaded, prompt_text]
             )
             if res and res.text:
-                raw = res.text.strip()
-                raw = re.sub(r"^```(?:json)?\s*", "", raw)
-                raw = re.sub(r"\s*```$", "", raw)
-                try:
-                    return json.loads(raw)
-                except json.JSONDecodeError:
-                    m = re.search(r"\[.*\]", raw, re.DOTALL)
-                    if m:
-                        return json.loads(m.group(0))
+                parsed = parse_json_response(res.text)
+                if parsed is not None:
+                    return parsed
         except Exception as e:
             print(f"  Model {model_name} failed: {e}")
             last_error = e
+
+    # Auto-detect fallback: agar upar wale na chalein to API se available models khud dhoondho
+    try:
+        for m in client.models.list():
+            m_name = getattr(m, "name", "")
+            if "gemini" in m_name.lower() and ("flash" in m_name.lower() or "pro" in m_name.lower()):
+                clean_name = m_name.replace("models/", "")
+                if clean_name in GEMINI_MODELS:
+                    continue
+                try:
+                    print(f"  Trying auto-detected model: {clean_name}...")
+                    res = client.models.generate_content(
+                        model=clean_name,
+                        contents=[uploaded, prompt_text]
+                    )
+                    if res and res.text:
+                        parsed = parse_json_response(res.text)
+                        if parsed is not None:
+                            return parsed
+                except Exception as e:
+                    print(f"  Auto-detected model {clean_name} failed: {e}")
+                    last_error = e
+    except Exception as e:
+        last_error = e
+
     print(f"  Warning: could not parse JSON for chunk. Last error: {last_error}")
     return []
 
@@ -246,4 +280,3 @@ media = MediaFileUpload("output_dubbed.mp4", chunksize=-1, resumable=True)
 request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 res = request.execute()
 print(f"Done! Uploaded Video ID: {res.get('id')}")
-
