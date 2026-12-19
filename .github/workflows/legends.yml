@@ -6,11 +6,20 @@ on:
       video_file:
         description: 'Local filename (input.mp4) OR Google Drive Share Link'
         required: true
-        default: 'input.mp4'
+        type: string
+      target_lang:
+        description: 'Language select karo (hi = Hindi, en = English)'
+        required: true
+        default: 'hi'
+        type: choice
+        options:
+          - hi
+          - en
 
 jobs:
   dub_and_upload:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,17 +29,22 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install system dependencies (FFmpeg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
 
       - name: Install Python dependencies
         run: |
           pip install --upgrade pip
-          pip install google-genai edge-tts gdown demucs torch torchaudio google-api-python-client google-auth-oauthlib
+          pip install numpy torch torchaudio demucs gdown edge-tts google-genai google-auth google-api-python-client
 
       - name: Run Dubbing & Upload Bot
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
           VIDEO_SOURCE: ${{ github.event.inputs.video_file }}
-        run: python story_test_bot.py
+          TARGET_LANG: ${{ github.event.inputs.target_lang }}
+        run: |
+          python story_test_bot.py
+
