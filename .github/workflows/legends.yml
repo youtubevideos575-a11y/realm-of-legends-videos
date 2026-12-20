@@ -3,22 +3,23 @@ name: Auto English Dub Video & Upload
 on:
   workflow_dispatch:
     inputs:
-      video_file:
-        description: 'Local filename (input.mp4) OR Google Drive Share Link'
+      input:
+        description: "Google Drive Video URL"
         required: true
         type: string
-      target_lang:
-        description: 'Language select karo (hi = Hindi, en = English)'
-        required: true
-        default: 'hi'
+      language:
+        description: "Dub Language (en ya hi)"
+        required: false
+        default: "en"
         type: choice
         options:
-          - hi
           - en
+          - hi
 
 jobs:
   dub_and_upload:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
 
     steps:
       - name: Checkout repository
@@ -27,24 +28,24 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install system dependencies (FFmpeg)
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
 
       - name: Install Python dependencies
         run: |
-          pip install --upgrade pip
-          pip install numpy torch torchaudio demucs gdown edge-tts google-genai google-auth google-api-python-client
+          python -m pip install --upgrade pip
+          pip install edge-tts gdown google-generativeai requests pillow google-auth google-auth-oauthlib google-api-python-client
 
       - name: Run Dubbing & Upload Bot
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
-          VIDEO_SOURCE: ${{ github.event.inputs.video_file }}
-          TARGET_LANG: ${{ github.event.inputs.target_lang }}
+          INPUT: ${{ github.event.inputs.input }}
+          LANGUAGE: ${{ github.event.inputs.language }}
         run: |
           python story_test_bot.py
 
