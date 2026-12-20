@@ -72,7 +72,8 @@ def get_duration(file_path):
     return float(probe.stdout.strip())
 
 video_duration_sec = get_duration(INPUT_VIDEO)
-print(f"Video duration: {video_duration_sec/60.0:.2f} minutes ({int(video_duration_sec)}s)")
+video_size_gb = os.path.getsize(INPUT_VIDEO) / (1024 ** 3)
+print(f"Video duration: {video_duration_sec/60.0:.2f} min ({int(video_duration_sec)}s) | Size: {video_size_gb:.2f} GB")
 
 # 2. Gemini setup
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -156,7 +157,6 @@ def generate_seo_and_thumbnail_plan(story_notes_text, source_hint):
             if res and res.text:
                 parsed = parse_json_response(res.text)
                 if isinstance(parsed, dict) and parsed.get("title"):
-                    # Ensure season label is present in final title
                     if "season" not in parsed["title"].lower():
                         parsed["title"] = f"{parsed['title'].strip()} | {season_label}"
                     return parsed
@@ -164,7 +164,7 @@ def generate_seo_and_thumbnail_plan(story_notes_text, source_hint):
             print(f"  SEO model {model_name} failed: {e}")
 
     return {
-        "title": f"{DEFAULT_TITLE}",
+        "title": DEFAULT_TITLE,
         "description": DEFAULT_DESC,
         "tags": ["Donghua", "Manhwa", "Recap", season_label],
         "thumb_badge": season_label.upper(),
@@ -219,7 +219,8 @@ def create_catching_thumbnail(image_prompt, badge_text, input_video_path, out_th
     return out_thumb if os.path.exists(out_thumb) else None
 
 async def make_tts(text, out_file, voice=PRIMARY_VOICE, rate="+0%"):
-    for attempt in range(1, 5):
+    # FAST RETRY: sirf 2 baar aur 1.0s sleep taaki 6h timeout na ho, aur aawaz ek hi rahe
+    for attempt in range(1, 3):
         try:
             comm = edge_tts.Communicate(text, voice, rate=rate)
             await comm.save(out_file)
@@ -227,11 +228,11 @@ async def make_tts(text, out_file, voice=PRIMARY_VOICE, rate="+0%"):
                 return True
         except Exception as e:
             print(f"  TTS retry {attempt}: {e}")
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(1.0)
     return False
 
-# 3. SMOOTH & CLEAN PART-PART PROCESSING (90s chunks + 0% background bleed + SINGLE voice)
-CHUNK_SEC = 90
+# 3. FAST & CLEAN PROCESSING (180s chunks + 0% background bleed + SINGLE voice)
+CHUNK_SEC = 180  # 3-minute chunks -> 2x faster processing under 6h limit
 num_chunks = math.ceil(video_duration_sec / CHUNK_SEC)
 os.makedirs("final_parts", exist_ok=True)
 final_audio_list = []
@@ -243,7 +244,7 @@ for i in range(num_chunks):
     if dur_t < 1:
         continue
 
-    print(f"\n=== Processing Clean Part {i+1}/{num_chunks} [{int(start_t)}s - {int(start_t+dur_t)}s] ===")
+    print(f"\n=== Processing Fast Clean Part {i+1}/{num_chunks} [{int(start_t)}s - {int(start_t+dur_t)}s] ===")
     chunk_video = f"chunk_{i:04d}.mp4"
     silent_base_path = f"bg_{i:04d}.wav"
     part_mixed_audio = f"final_parts/part_{i:04d}.wav"
@@ -275,7 +276,7 @@ for i in range(num_chunks):
         "1. Translate ONLY what is actually spoken/shown. NO filler and NO repeating lines.\n"
         "2. Timestamps MUST match when the character speaks or the subtitle appears.\n"
         "3. Keep each line short enough to be spoken smoothly within (end - start) seconds.\n"
-        "4. Combine very quick consecutive phrases of the same speaker into 1 natural sentence.\n"
+        "4. Combine very quick consecutive phrases of the same speaker into 1 natural sentence to reduce TTS calls.\n"
         "5. If Hindi is requested, write ONLY simple everyday bolchal Hindi in Devanagari.\n"
         "6. If there is no speech, return []"
     )
