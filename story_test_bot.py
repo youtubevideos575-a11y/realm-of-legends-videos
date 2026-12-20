@@ -1,308 +1,262 @@
-import asyncio
-import json
-import math
 import os
 import re
+import json
+import math
+import time
+import base64
+import shutil
+import asyncio
 import subprocess
-from io import BytesIO
-
-import edge_tts
-import gdown
-import google.generativeai as genai
 import requests
+from concurrent.futures import ThreadPoolExecutor
+
+import gdown
+import edge_tts
+from PIL import Image, ImageDraw, ImageFont
 from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from PIL import Image, ImageDraw, ImageFont
 
-# ================= SETTINGS =================
+# ================= CONFIG =================
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-TOKEN_JSON_STR = os.environ.get("TOKEN_JSON_2", "").strip()
+TOKEN_JSON_2 = os.environ.get("TOKEN_JSON_2", "").strip()
+INPUT_URL = os.environ.get("INPUT", "").strip()
+TARGET_LANG = os.environ.get("LANGUAGE", "en").strip().lower()
 
-DRIVE_URL = os.environ.get("INPUT", "").strip()
-LANGUAGE = os.environ.get("LANGUAGE", "en").strip().lower()  # "en" ya "hi"
+PART_SEC = 3600       # 1 hour per part
+CHUNK_SEC = 180       # 3 min chunks for accurate sync
+MAX_ATEMPO = 1.35     # Maximum speed-up limit for audio sync
+WORK_DIR = "work_dub"
 
-PART_SEC = 3600        # 1 ghanta (3600s) per YouTube upload part
-CHUNK_SEC = 180        # 3 minute chunk dubbing ke liye
-MAX_PARALLEL_TTS = 5   # Ek saath 5 edge-tts lines (3-4x fast)
-MAX_ATEMPO = 1.35      # Sync drift rokne ke liye speed limit
+VOICE_MAP = {
+    "en": "en-US-ChristopherNeural",
+    "hi": "hi-IN-MadhurNeural",
+}
+VOICE = VOICE_MAP.get(TARGET_LANG, "en-US-ChristopherNeural")
 
-VOICE_NAME = "AndrewMultilingualNeural" if LANGUAGE == "en" else "MadhurNeural"
+GEMINI_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+]
 
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
 
-
-# ================= HELPERS =================
 def run_cmd(cmd):
-    subprocess.run(cmd, check=True)
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Command failed: {' '.join(cmd)}\n{res.stderr[-1500:]}")
+    return res.stdout
 
 
 def get_duration(file_path):
     cmd = [
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", file_path
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        file_path
     ]
-    out = subprocess.check_output(cmd).decode().strip()
-    return float(out) if out else 0.0
+    out = run_cmd(cmd).strip()
+    return float(out)
 
 
 def extract_drive_id(url):
-    m = re.search(r"/d/([a-zA-Z0-9_-]+)", url)
-    if m:
-        return m.group(1)
-    m = re.search(r"id=([a-zA-Z0-9_-]+)", url)
-    return m.group(1) if m else url
+    patterns = [
+        r"/file/d/([a-zA-Z0-9_-]+)",
+        r"id=([a-zA-Z0-9_-]+)",
+        r"/d/([a-zA-Z0-9_-]+)"
+    ]
+    for p in patterns:
+        m = re.search(p, url)
+        if m:
+            return m.group(1)
+    return None
 
 
-def download_from_drive(url, out_path="input_full.mp4"):
-    fid = extract_drive_id(url)
-    gdown.download(id=fid, output=out_path, quiet=False)
-    return out_path
+def download_video(url, out_path):
+    print(f"Downloading video from: {url}")
+    file_id = extract_drive_id(url)
+    if file_id:
+        gdown.download(id=file_id, output=out_path, quiet=False)
+    else:
+        gdown.download(url, output=out_path, quiet=False, fuzzy=True)
+    if not os.path.exists(out_path) or os.path.getsize(out_path) < 10000:
+        raise RuntimeError("Video download failed or file is too small.")
 
 
-def detect_season_from_text(text):
-    m = re.search(r"(season\s*\d+|s\d+)", text, re.IGNORECASE)
-    return m.group(1).title() if m else "Season 1"
-
-
-# ================= GEMINI TRANSCRIBE & TRANSLATE =================
-def translate_chunk_with_gemini(audio_wav, chunk_dur):
-    lang_label = (
-        "natural simple English"
-        if LANGUAGE == "en"
-        else "simple everyday spoken Hindi (natural Devanagari)"
-    )
-    prompt = f"""
-Listen to this {chunk_dur:.1f}s audio clip carefully.
-Return ONLY a valid JSON array of spoken dialogues with accurate start and end timestamps in seconds (0 to {chunk_dur:.1f}).
-Translate every dialogue into {lang_label}. Keep translations concise so they fit the spoken duration.
-Format strictly like:
-[{{"start": 1.2, "end": 4.0, "text": "..."}}]
-If no speech, return [].
-"""
-    uploaded = genai.upload_file(audio_wav)
-    try:
-        model = genai.GenerativeModel("gemini-2.5-flash")
-        resp = model.generate_content([prompt, uploaded])
-        raw = resp.text.strip()
-        raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
-        data = json.loads(raw)
-        return data if isinstance(data, list) else []
-    except Exception as e:
-        print(f"Gemini error: {e}")
-        return []
-    finally:
+def call_gemini_rest(parts, timeout=180):
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is empty in environment.")
+    last_err = None
+    for model in GEMINI_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+        payload = {"contents": [{"parts": parts}]}
         try:
-            genai.delete_file(uploaded.name)
-        except Exception:
-            pass
+            r = requests.post(url, json=payload, timeout=timeout)
+            if r.status_code == 200:
+                data = r.json()
+                candidates = data.get("candidates", [])
+                if candidates:
+                    return candidates[0]["content"]["parts"][0]["text"]
+            else:
+                last_err = f"{model} HTTP {r.status_code}: {r.text[:500]}"
+                print(f"[Gemini Warning] {last_err}")
+        except Exception as e:
+            last_err = f"{model} Exception: {e}"
+            print(f"[Gemini Warning] {last_err}")
+    raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
 
 
-# ================= AUTO VIRAL SEO + THUMBNAIL HOOK =================
-def generate_viral_metadata(sample_dialogues, season_label, part_num, total_parts, lang_tag):
-    joined = "\n".join(sample_dialogues[:120])[:6000]
+def translate_chunk_with_gemini(wav_path, chunk_duration):
+    with open(wav_path, "rb") as f:
+        audio_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+    lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     prompt = f"""
-Based on these translated dialogues from a cultivation donghua/manhua recap ({season_label}, Part {part_num}/{total_parts}, {lang_tag}):
+Listen carefully to this {chunk_duration:.1f}-second audio clip from a donghua/story video.
+Translate and adapt ALL spoken dialogue and narration into natural, engaging {lang_name} voiceover script.
+Rules:
+- Keep timing proportional so it fits naturally within {chunk_duration:.1f} seconds when spoken at normal pace.
+- Return ONLY the clean spoken script lines with no timestamps, no speaker labels, no markdown, no notes.
+- If there is only music/silence and no speech, return an empty string.
+"""
+    parts = [
+        {"text": prompt},
+        {
+            "inline_data": {
+                "mime_type": "audio/wav",
+                "data": audio_b64
+            }
+        }
+    ]
+    text = call_gemini_rest(parts, timeout=240).strip()
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return lines
+
+
+def generate_metadata_with_gemini(part_num, total_parts, sample_script):
+    lang_name = "English" if TARGET_LANG == "en" else "Hindi"
+    part_label = f"Part {part_num}/{total_parts}" if total_parts > 1 else "Full Story"
+    prompt = f"""
+You are a viral YouTube packaging expert for cultivation donghua & story videos.
+Based on this excerpt of the dubbed {lang_name} script ({part_label}):
 ---
-{joined}
+{sample_script[:2500]}
 ---
-Return ONLY valid JSON with these exact keys:
+Return STRICT JSON only (no markdown fences) with these exact keys:
 {{
-  "title": "Catchy curiosity-driven YouTube title under 75 chars (no part label needed, I will add it)",
-  "hook_top": "1-2 short punchy uppercase words for thumbnail top line (e.g. GOLD, CHEAT, DRAGON)",
-  "hook_bottom": "1-2 short punchy uppercase words for thumbnail bottom line (e.g. SYSTEM, ASCENDS, AWAKENS)",
-  "thumb_scene": "Vivid 1-sentence 3D donghua fantasy art scene matching this exact part, no text, no watermark",
-  "description_hook": "3-4 engaging sentences summarizing what happens in this part without spoiling the ending",
-  "tags": ["10 to 12 relevant YouTube search tags"]
+  "title": "Catchy viral YouTube title under 95 characters including {part_label if total_parts > 1 else ''}",
+  "description": "Engaging SEO description (3-4 short paragraphs) with relevant hashtags at bottom",
+  "tags": ["tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "tag7", "tag8"],
+  "hook": "2-4 WORD PUNCHY THUMBNAIL HOOK IN ALL CAPS"
 }}
 """
-    fallback = {
-        "title": f"He Awakens a Forbidden Cheat System in a Brutal Cultivation World!",
-        "hook_top": "CHEAT",
-        "hook_bottom": "SYSTEM",
-        "thumb_scene": "cinematic 3D donghua fantasy art, powerful young cultivator holding glowing golden sword, giant fiery dragon aura behind him, dark dramatic sky",
-        "description_hook": f"In {season_label} Part {part_num}, the battle for survival intensifies as hidden secrets and deadly enemies emerge!",
-        "tags": ["Donghua", "Manhua", "Anime Recap", lang_tag, "Cultivation Donghua", "System Manhwa"],
-    }
     try:
-        model = genai.GenerativeModel("gemini-2.5-flash")
-        resp = model.generate_content(prompt)
-        raw = resp.text.strip()
-        raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
-        meta = json.loads(raw)
-        for k, v in fallback.items():
-            if not meta.get(k):
-                meta[k] = v
-        return meta
+        raw = call_gemini_rest([{"text": prompt}], timeout=90).strip()
+        raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+        data = json.loads(raw)
+        return data
     except Exception as e:
-        print(f"Metadata error, using fallback: {e}")
-        return fallback
+        print(f"[Metadata Warning] Using fallback metadata: {e}")
+        return {
+            "title": f"Epic Cultivation Story Dubbed ({part_label})" if total_parts > 1 else "Epic Cultivation Story Full Dubbed",
+            "description": "Full dubbed cultivation donghua story. Subscribe for more epic parts!\n#donghua #cultivation #anime",
+            "tags": ["donghua", "cultivation", "story", "explained", "dubbed"],
+            "hook": "GOD TIER POWER"
+        }
 
 
-# ================= PARALLEL EDGE-TTS =================
-async def _tts_one(idx, text, out_mp3, sem):
-    async with sem:
-        for attempt in range(3):
-            try:
-                comm = edge_tts.Communicate(text, VOICE_NAME)
-                await comm.save(out_mp3)
-                return idx, out_mp3
-            except Exception as e:
-                print(f"TTS retry {attempt + 1} line {idx}: {e}")
-                await asyncio.sleep(1.0 * (attempt + 1))
-        return idx, None
-
-
-async def generate_tts_batch(lines, work_dir):
-    sem = asyncio.Semaphore(MAX_PARALLEL_TTS)
-    tasks = []
-    for i, item in enumerate(lines):
-        txt = (item.get("text") or "").strip()
-        if not txt:
-            continue
-        out_mp3 = os.path.join(work_dir, f"tts_{i}.mp3")
-        tasks.append(_tts_one(i, txt, out_mp3, sem))
-    results = await asyncio.gather(*tasks)
-    return {idx: path for idx, path in results if path and os.path.exists(path)}
-
-
-# ================= SYNCED CHUNK BUILDER =================
-def build_synced_chunk_audio(chunk_wav, chunk_dur, lines, work_dir, out_wav):
-    tts_map = asyncio.run(generate_tts_batch(lines, work_dir))
-
-    base_wav = os.path.join(work_dir, "base_silence.wav")
+def make_thumbnail(video_path, hook_text, out_jpg):
+    frame_jpg = out_jpg + ".frame.jpg"
+    dur = get_duration(video_path)
+    seek_t = min(max(dur * 0.2, 5.0), max(dur - 5.0, 0.0))
     run_cmd([
-        "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
-        "-t", f"{chunk_dur:.3f}", base_wav
+        "ffmpeg", "-y", "-ss", str(seek_t), "-i", video_path,
+        "-frames:v", "1", "-q:v", "2", frame_jpg
     ])
+    img = Image.open(frame_jpg).convert("RGB").resize((1280, 720))
+    draw = ImageDraw.Draw(img)
 
-    inputs = ["-i", base_wav]
-    filters = []
-    mix_labels = ["[0:a]"]
-    input_idx = 1
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    font = ImageFont.truetype(font_path, 92) if os.path.exists(font_path) else ImageFont.load_default()
 
-    for i, item in enumerate(lines):
-        mp3_path = tts_map.get(i)
-        if not mp3_path:
-            continue
-        start_s = max(0.0, float(item.get("start", 0.0)))
-        end_s = min(chunk_dur, float(item.get("end", start_s + 2.0)))
-        slot_len = max(0.5, end_s - start_s)
-
-        raw_dur = get_duration(mp3_path)
-        if raw_dur <= 0.05:
-            continue
-
-        tempo = 1.0
-        if raw_dur > slot_len:
-            tempo = min(MAX_ATEMPO, raw_dur / slot_len)
-
-        delay_ms = int(round(start_s * 1000))
-        inputs.extend(["-i", mp3_path])
-        filters.append(
-            f"[{input_idx}:a]atempo={tempo:.3f},aresample=async=1,adelay={delay_ms}|{delay_ms}[a{input_idx}]"
-        )
-        mix_labels.append(f"[a{input_idx}]")
-        input_idx += 1
-
-    if len(mix_labels) == 1:
-        run_cmd(["ffmpeg", "-y", "-i", base_wav, "-t", f"{chunk_dur:.3f}", out_wav])
-        return
-
-    filter_str = (
-        ";".join(filters)
-        + f";{''.join(mix_labels)}amix=inputs={len(mix_labels)}:normalize=0,alimiter=limit=0.95[outa]"
-    )
-    run_cmd([
-        "ffmpeg", "-y", *inputs,
-        "-filter_complex", filter_str,
-        "-map", "[outa]",
-        "-t", f"{chunk_dur:.3f}",
-        "-ar", "24000", "-ac", "1",
-        out_wav
-    ])
-
-
-# ================= PRO AI THUMBNAIL (HUNG STYLE) =================
-def _load_bold_font(size):
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            return ImageFont.truetype(path, size)
-    return ImageFont.load_default()
-
-
-def make_thumbnail(scene_prompt, hook_top, hook_bottom, season_label, part_num, out_jpg):
-    full_prompt = (
-        f"{scene_prompt}, ultra detailed, vibrant dramatic lighting, sharp focus, "
-        f"no text, no letters, no watermark, no subtitles, {season_label} Part {part_num}"
-    )
-    url = (
-        f"https://image.pollinations.ai/prompt/{requests.utils.quote(full_prompt)}"
-        f"?width=1280&height=720&nologo=true&model=flux"
-    )
-
-    img = None
-    for attempt in range(3):
-        try:
-            r = requests.get(url, timeout=45)
-            if r.status_code == 200 and len(r.content) > 15000:
-                img = Image.open(BytesIO(r.content)).convert("RGBA").resize((1280, 720))
-                break
-        except Exception as e:
-            print(f"Thumbnail retry {attempt + 1}: {e}")
-
-    if img is None:
-        return None
-
+    # Subtle bottom gradient bar for readability
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
-    for x in range(0, 650):
-        alpha = int(185 * (1 - x / 650))
-        odraw.line([(x, 0), (x, 720)], fill=(0, 0, 0, alpha))
-    img = Image.alpha_composite(img, overlay)
-
+    odraw.rectangle([(0, 500), (1280, 720)], fill=(0, 0, 0, 145))
+    img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
     draw = ImageDraw.Draw(img)
-    font_big = _load_bold_font(96)
-    font_sub = _load_bold_font(54)
 
-    draw.text(
-        (55, 210), hook_top.upper()[:14],
-        font=font_big, fill=(255, 220, 0, 255),
-        stroke_width=8, stroke_fill=(0, 0, 0, 255)
-    )
-    draw.text(
-        (55, 325), hook_bottom.upper()[:14],
-        font=font_big, fill=(255, 255, 255, 255),
-        stroke_width=8, stroke_fill=(0, 0, 0, 255)
-    )
-    draw.text(
-        (55, 455), f"PART {part_num}",
-        font=font_sub, fill=(255, 90, 40, 255),
-        stroke_width=6, stroke_fill=(0, 0, 0, 255)
-    )
+    hook_text = (hook_text or "EPIC STORY").upper()[:24]
+    bbox = draw.textbbox((0, 0), hook_text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    x = (1280 - tw) // 2
+    y = 560
 
-    img.convert("RGB").save(out_jpg, "JPEG", quality=95)
-    return out_jpg
+    draw.text((x + 4, y + 4), hook_text, font=font, fill=(0, 0, 0))
+    draw.text((x, y), hook_text, font=font, fill=(255, 230, 0))
+    img.save(out_jpg, "JPEG", quality=92)
+    if os.path.exists(frame_jpg):
+        os.remove(frame_jpg)
 
 
-# ================= YOUTUBE UPLOAD =================
-def get_youtube_service():
-    creds_info = json.loads(TOKEN_JSON_STR)
-    creds = Credentials.from_authorized_user_info(creds_info)
+async def tts_one(text, out_mp3):
+    communicate = edge_tts.Communicate(text, VOICE)
+    await communicate.save(out_mp3)
+
+
+def synthesize_chunk_audio(lines, target_dur, out_wav):
+    full_text = " ".join(lines).strip()
+    if not full_text:
+        run_cmd([
+            "ffmpeg", "-y", "-f", "lavfi", "-i", f"anullsrc=r=24000:cl=mono",
+            "-t", f"{target_dur:.3f}", out_wav
+        ])
+        return
+
+    raw_mp3 = out_wav + ".raw.mp3"
+    asyncio.run(tts_one(full_text, raw_mp3))
+    tts_dur = get_duration(raw_mp3)
+
+    if tts_dur <= 0.1:
+        run_cmd([
+            "ffmpeg", "-y", "-f", "lavfi", "-i", f"anullsrc=r=24000:cl=mono",
+            "-t", f"{target_dur:.3f}", out_wav
+        ])
+        return
+
+    ratio = tts_dur / max(target_dur, 0.1)
+    if ratio > 1.0:
+        atempo = min(ratio, MAX_ATEMPO)
+        af = f"atempo={atempo:.4f},aresample=async=1,apad=whole_dur={target_dur:.3f}"
+    else:
+        af = f"aresample=async=1,apad=whole_dur={target_dur:.3f}"
+
+    run_cmd([
+        "ffmpeg", "-y", "-i", raw_mp3,
+        "-af", af,
+        "-t", f"{target_dur:.3f}",
+        "-ar", "24000", "-ac", "1", out_wav
+    ])
+    if os.path.exists(raw_mp3):
+        os.remove(raw_mp3)
+
+
+def get_youtube_client():
+    if not TOKEN_JSON_2:
+        raise RuntimeError("TOKEN_JSON_2 secret is missing.")
+    token_data = json.loads(TOKEN_JSON_2)
+    creds = Credentials.from_authorized_user_info(token_data)
+    if creds.expired and creds.refresh_token:
+        creds.refresh(Request())
     return build("youtube", "v3", credentials=creds)
 
 
-def upload_private_part(youtube, video_path, title, description, tags, thumb_path=None):
+def upload_to_youtube(youtube, video_path, thumb_path, meta):
     body = {
         "snippet": {
-            "title": title[:100],
-            "description": description[:5000],
-            "tags": tags[:15],
+            "title": meta["title"][:98],
+            "description": meta["description"][:4900],
+            "tags": meta.get("tags", [])[:15],
             "categoryId": "24",
         },
         "status": {
@@ -310,127 +264,117 @@ def upload_private_part(youtube, video_path, title, description, tags, thumb_pat
             "selfDeclaredMadeForKids": False,
         },
     }
-    media = MediaFileUpload(video_path, chunksize=-1, resumable=True)
+    media = MediaFileUpload(video_path, chunksize=10 * 1024 * 1024, resumable=True)
     req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    resp = req.execute()
+    resp = None
+    while resp is None:
+        status, resp = req.next_chunk()
+        if status:
+            print(f"Upload progress: {int(status.progress() * 100)}%")
     vid_id = resp["id"]
-    print(f"Uploaded PRIVATE: https://youtu.be/{vid_id}")
+    print(f"Uploaded video ID: https://youtu.be/{vid_id}")
 
-    if thumb_path and os.path.exists(thumb_path):
+    if os.path.exists(thumb_path):
         try:
             youtube.thumbnails().set(
-                videoId=vid_id, media_body=MediaFileUpload(thumb_path)
+                videoId=vid_id,
+                media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg")
             ).execute()
-            print("Thumbnail uploaded successfully!")
+            print("Thumbnail uploaded successfully.")
         except Exception as e:
-            print(f"Thumb upload skipped: {e}")
-    return vid_id
+            print(f"[Thumbnail Warning] {e}")
 
 
-# ================= MAIN PIPELINE =================
-def process_one_part(part_video, part_num, total_parts, season_label, youtube):
-    part_dur = get_duration(part_video)
-    num_chunks = math.ceil(part_dur / CHUNK_SEC)
+def process_one_part(part_mp4, part_num, total_parts, youtube):
+    part_dir = os.path.join(WORK_DIR, f"part_{part_num}")
+    os.makedirs(part_dir, exist_ok=True)
+    total_dur = get_duration(part_mp4)
+    num_chunks = math.ceil(total_dur / CHUNK_SEC)
+    print(f"=== START PART {part_num}/{total_parts} ({total_dur/60:.1f} min, {num_chunks} chunks) ===")
+
     chunk_wavs = []
-    collected_lines = []
+    sample_scripts = []
 
-    print(f"\n=== START PART {part_num}/{total_parts} ({part_dur/60:.1f} min, {num_chunks} chunks) ===")
+    for i in range(num_chunks):
+        start_t = i * CHUNK_SEC
+        c_dur = min(CHUNK_SEC, total_dur - start_t)
+        print(f"Part {part_num} | Chunk {i+1}/{num_chunks} [{int(start_t)}s - {int(start_t+c_dur)}s]")
 
-    for c in range(num_chunks):
-        c_start = c * CHUNK_SEC
-        c_dur = min(CHUNK_SEC, part_dur - c_start)
-        work_dir = f"work_p{part_num}_c{c}"
-        os.makedirs(work_dir, exist_ok=True)
-
-        orig_wav = os.path.join(work_dir, "orig.wav")
-        dub_wav = os.path.join(work_dir, "dub.wav")
+        orig_wav = os.path.join(part_dir, f"orig_{i:03d}.wav")
+        dub_wav = os.path.join(part_dir, f"dub_{i:03d}.wav")
 
         run_cmd([
-            "ffmpeg", "-y", "-ss", f"{c_start:.3f}", "-t", f"{c_dur:.3f}",
-            "-i", part_video, "-vn", "-ar", "16000", "-ac", "1", orig_wav
+            "ffmpeg", "-y", "-ss", str(start_t), "-t", str(c_dur),
+            "-i", part_mp4, "-vn", "-ac", "1", "-ar", "16000", orig_wav
         ])
 
-        print(f"Part {part_num} | Chunk {c+1}/{num_chunks} [{c_start:.0f}s - {c_start+c_dur:.0f}s]")
         lines = translate_chunk_with_gemini(orig_wav, c_dur)
-        for item in lines:
-            t = (item.get("text") or "").strip()
-            if t:
-                collected_lines.append(t)
+        if lines and len(" ".join(sample_scripts)) < 2500:
+            sample_scripts.extend(lines)
 
-        build_synced_chunk_audio(orig_wav, c_dur, lines, work_dir, dub_wav)
+        synthesize_chunk_audio(lines, c_dur, dub_wav)
         chunk_wavs.append(dub_wav)
 
-    concat_txt = f"concat_p{part_num}.txt"
+        if os.path.exists(orig_wav):
+            os.remove(orig_wav)
+
+    concat_txt = os.path.join(part_dir, "concat.txt")
     with open(concat_txt, "w") as f:
         for w in chunk_wavs:
             f.write(f"file '{os.path.abspath(w)}'\n")
 
-    final_dub_wav = f"dub_part_{part_num}.wav"
-    run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c", "copy", final_dub_wav])
-
-    final_part_mp4 = f"final_part_{part_num}.mp4"
+    merged_audio = os.path.join(part_dir, "merged_dub.wav")
     run_cmd([
-        "ffmpeg", "-y", "-i", part_video, "-i", final_dub_wav,
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-        "-shortest", final_part_mp4
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt,
+        "-c", "copy", merged_audio
     ])
 
-    lang_tag = "English Dub" if LANGUAGE == "en" else "Hindi Dub"
-    meta = generate_viral_metadata(collected_lines, season_label, part_num, total_parts, lang_tag)
+    final_mp4 = os.path.join(part_dir, f"final_part_{part_num}.mp4")
+    # Original video visuals remain 100% untouched (-c:v copy)
+    run_cmd([
+        "ffmpeg", "-y",
+        "-i", part_mp4,
+        "-i", merged_audio,
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "192k",
+        "-shortest", final_mp4
+    ])
 
-    title = f"{meta['title']} | {season_label} Part {part_num} ({lang_tag})"
-    desc = (
-        f"{meta['description_hook']}\n\n"
-        f"Watch {season_label} | Part {part_num}/{total_parts} ({lang_tag})\n"
-        f"Don't forget to LIKE, COMMENT, and SUBSCRIBE for more epic donghua and manhua recaps!\n\n"
-        f"Chapters:\n"
-        f"00:00 Story Begins\n"
-        f"20:00 Conflict Intensifies\n"
-        f"40:00 Major Turning Point\n\n"
-        f"#Donghua #ManhwaRecap #AnimeRecap #{lang_tag.replace(' ', '')} #CultivationDonghua #SystemManhwa"
-    )
-    tags = meta["tags"] + [season_label, f"Part {part_num}", lang_tag]
-
-    thumb_path = make_thumbnail(
-        meta["thumb_scene"], meta["hook_top"], meta["hook_bottom"],
-        season_label, part_num, f"thumb_p{part_num}.jpg"
-    )
-    upload_private_part(youtube, final_part_mp4, title, desc, tags, thumb_path)
-
-    for p in [part_video, final_dub_wav, final_part_mp4, concat_txt, thumb_path]:
-        if p and os.path.exists(p):
-            os.remove(p)
-    for c in range(num_chunks):
-        subprocess.run(["rm", "-rf", f"work_p{part_num}_c{c}"])
+    meta = generate_metadata_with_gemini(part_num, total_parts, " ".join(sample_scripts))
+    thumb_jpg = os.path.join(part_dir, f"thumb_{part_num}.jpg")
+    make_thumbnail(final_mp4, meta.get("hook", "EPIC STORY"), thumb_jpg)
+    upload_to_youtube(youtube, final_mp4, thumb_jpg, meta)
 
 
 def main():
-    if not DRIVE_URL:
-        raise ValueError("INPUT (Google Drive URL) khali hai!")
+    if not INPUT_URL:
+        raise RuntimeError("INPUT Google Drive URL is missing.")
+    if os.path.exists(WORK_DIR):
+        shutil.rmtree(WORK_DIR)
+    os.makedirs(WORK_DIR, exist_ok=True)
 
-    youtube = get_youtube_service()
-    full_video = download_from_drive(DRIVE_URL, "input_full.mp4")
-    total_dur = get_duration(full_video)
-    season_label = detect_season_from_text(DRIVE_URL)
+    raw_video = os.path.join(WORK_DIR, "input_video.mp4")
+    download_video(INPUT_URL, raw_video)
 
+    total_dur = get_duration(raw_video)
     num_parts = max(1, math.ceil(total_dur / PART_SEC))
     print(f"Total Duration: {total_dur/3600:.2f} hours -> Splitting into {num_parts} part(s) of 1 hour each.")
 
-    for p in range(num_parts):
-        p_start = p * PART_SEC
-        p_dur = min(PART_SEC, total_dur - p_start)
-        part_mp4 = f"raw_part_{p+1}.mp4"
-        run_cmd([
-            "ffmpeg", "-y", "-ss", f"{p_start:.3f}", "-t", f"{p_dur:.3f}",
-            "-i", full_video, "-c", "copy", part_mp4
-        ])
-        process_one_part(part_mp4, p + 1, num_parts, season_label, youtube)
+    youtube = get_youtube_client()
 
-    if os.path.exists(full_video):
-        os.remove(full_video)
+    for p in range(num_parts):
+        part_mp4 = os.path.join(WORK_DIR, f"src_part_{p+1}.mp4")
+        start_s = p * PART_SEC
+        dur_s = min(PART_SEC, total_dur - start_s)
+        run_cmd([
+            "ffmpeg", "-y", "-ss", str(start_s), "-t", str(dur_s),
+            "-i", raw_video, "-c", "copy", part_mp4
+        ])
+        process_one_part(part_mp4, p + 1, num_parts, youtube)
+        if os.path.exists(part_mp4):
+            os.remove(part_mp4)
 
 
 if __name__ == "__main__":
     main()
-
