@@ -26,12 +26,12 @@ TOKEN_JSON_2 = os.environ.get("TOKEN_JSON_2", "").strip()
 INPUT_URL = os.environ.get("INPUT", "").strip()
 TARGET_LANG = os.environ.get("LANGUAGE", "en").strip().lower()
 
-# Part 1 se shuru karne ke liye 1 set hai
-START_PART = int(os.environ.get("START_PART", "1"))
+START_PART = max(1, int(os.environ.get("START_PART", "1")))
+MAX_PARTS_PER_RUN = 1  # Har run mein 1 part (6 ghante ke andar 100% safe finish)
 
-PART_SEC = 3600       # 1 hour per part
-MAX_ATEMPO = 1.55     # Speed-up limit (natural sound + exact fit)
-BG_VOLUME = 0.08      # Original BGM/SFX ki halki aawaz (0.0 = band, 0.08 = halka balance)
+PART_SEC = 3600        # 1 hour per part
+MAX_ATEMPO = 1.55      # Natural speech speed-up cap
+BG_VOLUME = 0.08       # Original BGM/SFX balance
 WORK_DIR = "work_dub"
 
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "base").strip()
@@ -48,6 +48,21 @@ GEMINI_MODELS = [
     "gemini-3.8-flash",
     "gemini-3.6-flash",
 ]
+
+# Fixed Intro/Outro copy (same across every video)
+FIXED_INTRO_TITLE = "AI DUBBED DISCLAIMER"
+FIXED_INTRO_SUB = "Like, Subscribe & Comment your feedback\nif any improvement is needed!"
+FIXED_INTRO_VOICE = (
+    "This video is AI dubbed. Please like, subscribe, and leave a comment "
+    "if any improvement can be made."
+)
+
+FIXED_OUTRO_TITLE = "THANKS FOR WATCHING"
+FIXED_OUTRO_SUB = "Like, Subscribe & Comment\nyour suggestions for improvements!"
+FIXED_OUTRO_VOICE = (
+    "Thanks for watching. Like, subscribe, and leave a comment "
+    "with any improvements."
+)
 
 
 def run_cmd(cmd):
@@ -71,8 +86,7 @@ def get_duration(file_path):
         "-of", "default=noprint_wrappers=1:nokey=1",
         file_path
     ]
-    out = run_cmd(cmd).strip()
-    return float(out)
+    return float(run_cmd(cmd).strip())
 
 
 def get_whisper_model():
@@ -84,12 +98,7 @@ def get_whisper_model():
 
 
 def extract_drive_id(url):
-    patterns = [
-        r"/file/d/([a-zA-Z0-9_-]+)",
-        r"id=([a-zA-Z0-9_-]+)",
-        r"/d/([a-zA-Z0-9_-]+)"
-    ]
-    for p in patterns:
+    for p in [r"/file/d/([a-zA-Z0-9_-]+)", r"id=([a-zA-Z0-9_-]+)", r"/d/([a-zA-Z0-9_-]+)"]:
         m = re.search(p, url)
         if m:
             return m.group(1)
@@ -119,41 +128,34 @@ def call_gemini_rest(parts, timeout=180):
                 r = requests.post(url, json=payload, timeout=timeout)
                 if r.status_code == 200:
                     data = r.json()
-                    candidates = data.get("candidates", [])
-                    if not candidates:
+                    cands = data.get("candidates", [])
+                    if not cands:
                         return ""
-                    content = candidates[0].get("content", {})
-                    resp_parts = content.get("parts", [])
-                    if not resp_parts:
-                        return ""
-                    return resp_parts[0].get("text", "")
-                elif r.status_code in (429, 503):
+                    resp_parts = cands[0].get("content", {}).get("parts", [])
+                    return resp_parts[0].get("text", "") if resp_parts else ""
+                if r.status_code in (429, 503):
                     last_err = f"{model} HTTP {r.status_code}"
-                    print(f"[Gemini Warning] {last_err} (retrying {attempt+1}/3...)")
                     time.sleep(3 * (attempt + 1))
                 else:
                     last_err = f"{model} HTTP {r.status_code}"
-                    print(f"[Gemini Warning] {last_err}")
                     break
             except Exception as e:
                 last_err = f"{model} Exception: {e}"
-                print(f"[Gemini Warning] {last_err}")
                 time.sleep(2)
     print(f"[Gemini Warning] All models failed ({last_err}).")
     return ""
 
 
 def transcribe_with_whisper(audio_wav):
-    """faster-whisper se exact start/end millisecond timestamp aur text nikalta hai."""
     model = get_whisper_model()
-    print("Transcribing exact speech timestamps with faster-whisper (VAD ON)...")
+    print("Transcribing exact speech timestamps with faster-whisper (Fast + VAD ON)...")
     segments, info = model.transcribe(
         audio_wav,
-        beam_size=5,
+        beam_size=2,
         vad_filter=True,
         vad_parameters=dict(min_silence_duration_ms=250),
     )
-    print(f"Detected source language: {info.language} (prob {info.language_probability:.2f})")
+    print(f"Detected language: {info.language} ({info.language_probability:.2f})")
     results = []
     seen = set()
     for seg in segments:
@@ -169,38 +171,32 @@ def transcribe_with_whisper(audio_wav):
             "end": round(float(seg.end), 3),
             "src_text": txt,
         })
-    print(f"Total exact speech segments detected: {len(results)}")
+    print(f"Detected {len(results)} speech segments.")
     return results
 
 
 def translate_single_line(src_text, dur):
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
-    prompt = f"Translate this donghua dialogue into one short, natural {lang_name} line (fits in {dur:.1f}s). Return ONLY the translated line, no quotes or notes:\n{src_text}"
+    prompt = (
+        f"Translate this donghua dialogue into one short, natural {lang_name} line "
+        f"(fits in {dur:.1f}s). Return ONLY the translated line:\n{src_text}"
+    )
     raw = call_gemini_rest([{"text": prompt}], timeout=60).strip()
-    raw = raw.splitlines()[0].strip() if raw else ""
-    return raw.strip('"').strip("'")
+    return raw.splitlines()[0].strip().strip('"').strip("'") if raw else ""
 
 
 def translate_batch_with_gemini(batch_segments):
-    """Whisper ke exact timestamps ko chhuye bina sirf text ko chhote dialogue mein badalta hai."""
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
-    items = []
-    for i, s in enumerate(batch_segments):
-        dur = max(0.4, s["end"] - s["start"])
-        items.append({"id": i, "dur": round(dur, 2), "text": s["src_text"]})
-
+    items = [
+        {"id": i, "dur": round(max(0.4, s["end"] - s["start"]), 2), "text": s["src_text"]}
+        for i, s in enumerate(batch_segments)
+    ]
     prompt = f"""
-You are an expert 3D donghua dubbing translator.
-Translate each dialogue item into very SHORT, natural, punchy {lang_name} that finishes inside its "dur" (duration in seconds).
-
+Translate each dialogue item into very SHORT, natural, punchy {lang_name} that fits inside its "dur" seconds.
 Input JSON:
 {json.dumps(items, ensure_ascii=False)}
-
-Return STRICT JSON array ONLY with the SAME "id" values (no markdown fences, no extra notes):
-[
-  {{"id": 0, "text": "Short punchy translated line"}},
-  {{"id": 1, "text": "Next line"}}
-]
+Return STRICT JSON array ONLY with the SAME "id" values:
+[{{"id": 0, "text": "Short line"}}]
 """
     raw = call_gemini_rest([{"text": prompt}], timeout=120).strip()
     mapping = {}
@@ -223,85 +219,115 @@ Return STRICT JSON array ONLY with the SAME "id" values (no markdown fences, no 
     return mapping
 
 
-def translate_all_segments(segments, batch_size=10):
+def translate_all_segments(segments, batch_size=12):
     translated = []
     total = len(segments)
     for start_idx in range(0, total, batch_size):
         batch = segments[start_idx:start_idx + batch_size]
-        print(f"Translating lines {start_idx + 1}-{start_idx + len(batch)}/{total}...")
+        print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total}...")
         mapping = translate_batch_with_gemini(batch)
         for local_i, seg in enumerate(batch):
             en_text = mapping.get(local_i, "").strip()
-            # Agar batch se koi line miss ho jaye to single-line fallback chalayega
             if not en_text:
-                dur = max(0.4, seg["end"] - seg["start"])
-                en_text = translate_single_line(seg["src_text"], dur)
+                en_text = translate_single_line(seg["src_text"], max(0.4, seg["end"] - seg["start"]))
             if en_text:
-                translated.append({
-                    "start": seg["start"],
-                    "end": seg["end"],
-                    "text": en_text,
-                })
-        time.sleep(1)
-    print(f"Total translated lines ready for TTS: {len(translated)}/{total}")
+                translated.append({"start": seg["start"], "end": seg["end"], "text": en_text})
+        time.sleep(0.5)
+    print(f"Translated {len(translated)}/{total} lines.")
     return translated
 
 
-def generate_metadata_with_gemini(part_num, total_parts, sample_script):
+def format_ts(sec):
+    m = int(sec // 60)
+    s = int(sec % 60)
+    return f"{m:02d}:{s:02d}"
+
+
+def build_chapters(translated_segs, total_dur):
+    if not translated_segs:
+        return "00:00 Story Begins"
+    step = max(300, int(total_dur // 6))
+    lines = ["00:00 Introduction & Awakening"]
+    for t in range(step, int(total_dur) - 60, step):
+        snippet = ""
+        for seg in translated_segs:
+            if seg["start"] >= t:
+                words = seg["text"].split()[:6]
+                snippet = " ".join(words).strip(".,!?")
+                break
+        label = snippet.title() if len(snippet) > 6 else f"Chapter {len(lines) + 1}"
+        lines.append(f"{format_ts(t)} {label}")
+    return "\n".join(lines)
+
+
+def generate_metadata_with_gemini(part_num, total_parts, sample_script, chapters_text):
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
-    part_label = f"Part {part_num}/{total_parts}" if total_parts > 1 else "Full Story"
+    part_tag = f" | Part {part_num}" if total_parts > 1 else ""
     prompt = f"""
-You are a viral YouTube packaging expert for 3D cultivation donghua recap channels (like HUNG Supreme Evolution).
-Based on this excerpt of the dubbed {lang_name} script ({part_label}):
+You are a top viral YouTube strategist for 3D Chinese Donghua & Cultivation Anime channels (like HUNG Supreme Evolution).
+Read this {lang_name} story excerpt (Part {part_num} of {total_parts}):
 ---
-{sample_script[:2500]}
+{sample_script[:3000]}
 ---
-Return STRICT JSON only (no markdown fences) with these exact keys:
+Return STRICT JSON ONLY (no markdown fences) with these exact keys:
 {{
-  "title": "Catchy viral YouTube title under 95 characters including {part_label if total_parts > 1 else ''}",
-  "description": "Engaging SEO description (3-4 short paragraphs) with relevant hashtags at bottom",
-  "tags": ["tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "tag7", "tag8"],
-  "hook": "2-4 WORD PUNCHY THUMBNAIL HOOK IN ALL CAPS (e.g. 10X POWER, DRAGON ASCENT, SSS-RANK)",
-  "thumb_prompt": "Ultra detailed 3D Chinese Donghua CGI YouTube thumbnail background matching this exact story. Main hero on the RIGHT side facing slightly left, glowing golden/fire/purple qi aura, dramatic dragon or spiritual beasts or floating talismans behind him, dark smoky space on the LEFT side for big text overlay, Unreal Engine 5 render, sharp face, cinematic lighting, 16:9 widescreen, no text, no letters, no watermark"
+  "title": "ONE-LINE high-CTR viral YouTube title (max 85 chars) with emotional curiosity hook + '{part_tag}' at the end.",
+  "summary_hook": "2 punchy paragraphs summarizing the thrilling plot, betrayal, power-up, and climax of this episode to hook viewers to watch till the end.",
+  "tags": ["donghua", "cultivation anime", "3d donghua", "anime recap", "english dubbed donghua", "martial arts anime", "overpowered mc", "system anime", "xianxia", "donghua full movie", "new donghua 2026", "cultivation story"],
+  "hook": "2-3 WORD VIRAL THUMBNAIL TEXT IN ALL CAPS (e.g. GOD AWAKENED, 1000X POWER, BETRAYED TO KING)",
+  "thumb_prompt": "Masterpiece 3D Chinese Donghua CGI key art thumbnail, Unreal Engine 5 render, 8k resolution. On the RIGHT and CENTER-RIGHT: a handsome cool young male cultivator hero with glowing golden-blue eyes and flowing dark hair standing beside a stunning ethereal jade-beauty heroine in flowing silk robes with glowing celestial aura, intense dramatic expressions, blazing golden dragon spirit and magical energy swirling around them. On the LEFT third: dark moody atmospheric smoke and shadow space for bold text. Sharp focus, cinematic rim lighting, vibrant contrast, no text, no letters, no watermark"
 }}
 """
     try:
         raw = call_gemini_rest([{"text": prompt}], timeout=90).strip()
-        if not raw:
-            raise ValueError("Empty metadata response")
         raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
-        return json.loads(raw)
+        data = json.loads(raw)
     except Exception as e:
-        print(f"[Metadata Warning] Using fallback metadata: {e}")
-        return {
-            "title": f"Epic Cultivation Story Dubbed ({part_label})" if total_parts > 1 else "Epic Cultivation Story Full Dubbed",
-            "description": "Full dubbed cultivation donghua story. Subscribe for more epic parts!\n#donghua #cultivation #anime",
-            "tags": ["donghua", "cultivation", "story", "explained", "dubbed"],
-            "hook": "10X POWER",
-            "thumb_prompt": "Ultra detailed 3D Chinese Donghua CGI male cultivator hero on the right side with glowing golden dragon aura and floating talismans, dark fiery atmosphere on the left side for text, Unreal Engine 5 render, 8k cinematic lighting, no text, no watermark"
+        print(f"[Metadata Warning] Using viral fallback: {e}")
+        data = {
+            "title": f"Everyone Mocked the Weakest Cultivator—Until His Forbidden Power Awakened{part_tag}",
+            "summary_hook": (
+                "Betrayed and underestimated by everyone in his clan, a young cultivator unlocks an ancient forbidden power that shakes the heavens!\n\n"
+                "Watch this intense 3D Donghua cultivation saga dubbed in clear English with immersive sound effects."
+            ),
+            "tags": [
+                "donghua", "cultivation anime", "3d donghua", "english dubbed donghua",
+                "overpowered mc", "martial arts", "xianxia", "anime story", "full dubbed"
+            ],
+            "hook": "GOD AWAKENED",
+            "thumb_prompt": (
+                "Masterpiece 3D Chinese Donghua CGI key art thumbnail, Unreal Engine 5 render, 8k. "
+                "On the right side: a handsome powerful young male cultivator with glowing golden eyes and blazing dragon aura alongside a gorgeous celestial jade-beauty heroine in flowing silk robes, intense dramatic action pose. "
+                "On the left side: dark smoky moody background space for text. Cinematic rim lighting, ultra detailed faces, no text, no watermark"
+            )
         }
+
+    full_desc = (
+        f"{data.get('summary_hook', '')}\n\n"
+        f"⏱️ CHAPTERS:\n{chapters_text}\n\n"
+        f"🔔 Subscribe to Realm of Legends for daily full-length 3D Donghua episodes!\n"
+        f"📌 Note: This episode features AI-assisted {lang_name} voice dubbing for international fans.\n\n"
+        f"#Donghua #Cultivation #3DDonghua #Anime #Xianxia #OverpoweredMC #FullEpisode"
+    )
+    data["description"] = full_desc
+    return data
 
 
 def generate_ai_thumbnail_bg(prompt, out_path):
     if not (CF_ACCOUNT_ID and CF_API_TOKEN and prompt):
         return False
     url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
-    headers = {
-        "Authorization": f"Bearer {CF_API_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    payload = {"prompt": prompt, "steps": 6}
+    headers = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"}
     for attempt in range(3):
         try:
-            r = requests.post(url, headers=headers, json=payload, timeout=90)
+            r = requests.post(url, headers=headers, json={"prompt": prompt, "steps": 8}, timeout=90)
             if r.status_code == 200:
                 img_b64 = r.json().get("result", {}).get("image")
                 if img_b64:
                     with open(out_path, "wb") as f:
                         f.write(base64.b64decode(img_b64))
-                    print("AI Donghua thumbnail background generated successfully!")
+                    print("High-CTR Hero+Heroine AI thumbnail background generated!")
                     return True
-            print(f"[Thumb AI Warning] Cloudflare ({r.status_code}), attempt {attempt+1}/3")
             time.sleep(5)
         except Exception as e:
             print(f"[Thumb AI Warning] {e}")
@@ -312,51 +338,48 @@ def generate_ai_thumbnail_bg(prompt, out_path):
 def make_thumbnail(video_path, hook_text, thumb_prompt, out_jpg):
     bg_path = out_jpg + ".bg.png"
     used_ai = generate_ai_thumbnail_bg(thumb_prompt, bg_path)
-
     if used_ai and os.path.exists(bg_path):
         img = Image.open(bg_path).convert("RGB").resize((1280, 720))
     else:
-        print("[Thumb Warning] Using video frame fallback.")
         frame_jpg = out_jpg + ".frame.jpg"
         dur = get_duration(video_path)
-        seek_t = min(max(dur * 0.2, 5.0), max(dur - 5.0, 0.0))
-        run_cmd([
-            "ffmpeg", "-y", "-ss", str(seek_t), "-i", video_path,
-            "-frames:v", "1", "-q:v", "2", frame_jpg
-        ])
+        seek_t = min(max(dur * 0.25, 5.0), max(dur - 5.0, 0.0))
+        run_cmd(["ffmpeg", "-y", "-ss", str(seek_t), "-i", video_path, "-frames:v", "1", "-q:v", "2", frame_jpg])
         img = Image.open(frame_jpg).convert("RGB").resize((1280, 720))
         if os.path.exists(frame_jpg):
             os.remove(frame_jpg)
 
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
-    for x in range(0, 620):
-        alpha = int(170 * (1 - x / 620.0))
-        odraw.line([(x, 0), (x, 720)], fill=(0, 0, 0, alpha))
+    for x in range(0, 560):
+        odraw.line([(x, 0), (x, 720)], fill=(0, 0, 0, int(195 * (1 - x / 560.0))))
     img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
     draw = ImageDraw.Draw(img)
 
-    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    words = (hook_text or "10X POWER").upper().strip().split()
+    draw.rectangle([(48, 48), (330, 102)], fill=(220, 20, 20))
+    badge_font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    b_font = ImageFont.truetype(badge_font_path, 30) if os.path.exists(badge_font_path) else ImageFont.load_default()
+    draw.text((64, 58), "FULL DUBBED", font=b_font, fill=(255, 255, 255))
+
+    words = (hook_text or "GOD AWAKENED").upper().strip().split()
     if len(words) >= 3:
         lines = [" ".join(words[:len(words)//2]), " ".join(words[len(words)//2:])]
     elif len(words) == 2:
         lines = [words[0], words[1]]
     else:
-        lines = [words[0]] if words else ["10X POWER"]
+        lines = [words[0]] if words else ["GOD", "AWAKENED"]
 
-    font_size = 115 if len(lines) == 2 else 125
-    font = ImageFont.truetype(font_path, font_size) if os.path.exists(font_path) else ImageFont.load_default()
+    font_size = 112 if len(lines) == 2 else 125
+    font = ImageFont.truetype(badge_font_path, font_size) if os.path.exists(badge_font_path) else ImageFont.load_default()
 
-    start_y = 200 if len(lines) == 2 else 280
+    start_y = 180 if len(lines) == 2 else 250
     colors = [(255, 230, 0), (255, 255, 255)]
     for idx, ln in enumerate(lines):
-        y = start_y + idx * (font_size + 18)
-        x = 55
-        draw.text((x + 6, y + 6), ln, font=font, fill=(0, 0, 0), stroke_width=8, stroke_fill=(0, 0, 0))
-        draw.text((x, y), ln, font=font, fill=colors[idx % 2], stroke_width=6, stroke_fill=(0, 0, 0))
+        y = start_y + idx * (font_size + 22)
+        draw.text((54, y + 8), ln, font=font, fill=(0, 0, 0), stroke_width=10, stroke_fill=(0, 0, 0))
+        draw.text((48, y), ln, font=font, fill=colors[idx % 2], stroke_width=7, stroke_fill=(0, 0, 0))
 
-    img.save(out_jpg, "JPEG", quality=94)
+    img.save(out_jpg, "JPEG", quality=95)
     if os.path.exists(bg_path):
         os.remove(bg_path)
 
@@ -364,88 +387,62 @@ def make_thumbnail(video_path, hook_text, thumb_prompt, out_jpg):
 def clean_tts_text(text):
     if not text:
         return ""
-    if TARGET_LANG == "en":
-        cleaned = re.sub(r"[^a-zA-Z0-9.,!?'\"\-\s]", " ", text)
-    else:
-        cleaned = re.sub(r"[^\u0900-\u097Fa-zA-Z0-9.,!?'\"\-\s]", " ", text)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    pattern = r"[^a-zA-Z0-9.,!?'\"\-\s]" if TARGET_LANG == "en" else r"[^\u0900-\u097Fa-zA-Z0-9.,!?'\"\-\s]"
+    return re.sub(r"\s+", " ", re.sub(pattern, " ", text)).strip()
 
 
 async def tts_one(text, out_mp3):
     clean = clean_tts_text(text)
     if not clean or len(clean) < 2:
         return False
-
     for attempt in range(3):
         try:
-            communicate = edge_tts.Communicate(clean, VOICE)
-            await communicate.save(out_mp3)
+            await edge_tts.Communicate(clean, VOICE).save(out_mp3)
             if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 500:
                 return True
         except Exception as e:
-            print(f"[TTS Warning] attempt {attempt+1}/3 failed: {e}")
+            print(f"[TTS Warning] attempt {attempt+1}/3: {e}")
             if os.path.exists(out_mp3):
                 try:
                     os.remove(out_mp3)
                 except OSError:
                     pass
-            await asyncio.sleep(2 * (attempt + 1))
+            await asyncio.sleep(1.5 * (attempt + 1))
     return False
 
 
 def make_silence(target_dur, out_wav):
-    run_cmd([
-        "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
-        "-t", f"{max(target_dur, 0.05):.3f}", out_wav
-    ])
+    run_cmd(["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", f"{max(target_dur, 0.05):.3f}", out_wav])
 
 
 def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
     if not segments:
         make_silence(total_dur, out_wav)
         return
-
-    print(f"Building EXACT timeline for {len(segments)} voice lines...")
     segments = sorted(segments, key=lambda x: x["start"])
-    timeline_files = []
-    cursor = 0.0
+    timeline_files, cursor = [], 0.0
 
     for j, seg in enumerate(segments):
         start_t = max(cursor, float(seg["start"]))
-        end_t = float(seg["end"])
-        if start_t >= total_dur - 0.1:
-            break
-        if end_t <= start_t + 0.15:
+        end_t = min(float(seg["end"]), total_dur)
+        if start_t >= total_dur - 0.1 or end_t <= start_t + 0.15:
             continue
-        end_t = min(end_t, total_dur)
 
-        gap_dur = start_t - cursor
-        if gap_dur > 0.02:
+        if start_t - cursor > 0.02:
             gap_wav = os.path.join(temp_dir, f"gap_{j:05d}.wav")
-            make_silence(gap_dur, gap_wav)
+            make_silence(start_t - cursor, gap_wav)
             timeline_files.append(gap_wav)
 
         slot_dur = end_t - start_t
         raw_mp3 = os.path.join(temp_dir, f"s_{j:05d}.mp3")
         fitted_wav = os.path.join(temp_dir, f"f_{j:05d}.wav")
         ok = asyncio.run(tts_one(seg["text"], raw_mp3))
-
         if ok and os.path.exists(raw_mp3):
             tts_dur = get_duration(raw_mp3)
             if tts_dur > 0.1:
                 ratio = tts_dur / slot_dur
-                if ratio > 1.0:
-                    atempo = min(ratio, MAX_ATEMPO)
-                    af = f"atempo={atempo:.4f},apad=whole_dur={slot_dur:.3f}"
-                else:
-                    af = f"apad=whole_dur={slot_dur:.3f}"
-                run_cmd([
-                    "ffmpeg", "-y", "-i", raw_mp3,
-                    "-af", af,
-                    "-t", f"{slot_dur:.3f}",
-                    "-ar", "24000", "-ac", "1",
-                    fitted_wav
-                ])
+                af = f"atempo={min(ratio, MAX_ATEMPO):.4f},apad=whole_dur={slot_dur:.3f}" if ratio > 1.0 else f"apad=whole_dur={slot_dur:.3f}"
+                run_cmd(["ffmpeg", "-y", "-i", raw_mp3, "-af", af, "-t", f"{slot_dur:.3f}", "-ar", "24000", "-ac", "1", fitted_wav])
                 timeline_files.append(fitted_wav)
             else:
                 make_silence(slot_dur, fitted_wav)
@@ -454,10 +451,9 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
         else:
             make_silence(slot_dur, fitted_wav)
             timeline_files.append(fitted_wav)
-
         cursor = end_t
 
-    if cursor < total_dur - 0.02:
+    if total_dur - cursor > 0.02:
         tail_wav = os.path.join(temp_dir, "tail.wav")
         make_silence(total_dur - cursor, tail_wav)
         timeline_files.append(tail_wav)
@@ -466,67 +462,102 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
     with open(concat_txt, "w", encoding="utf-8") as f:
         for wp in timeline_files:
             f.write(f"file '{os.path.abspath(wp)}'\n")
-
-    run_cmd([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt,
-        "-c", "copy", out_wav
-    ])
+    run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c", "copy", out_wav])
 
 
-def create_card_clip(title_text, sub_text, voice_text, width, height, out_mp4):
-    card_img = out_mp4 + ".png"
-    voice_mp3 = out_mp4 + ".mp3"
-    img = Image.new("RGB", (width, height), (12, 12, 18))
+def build_fixed_blue_background(width, height, out_png):
+    img = Image.new("RGB", (width, height), (10, 18, 38))
+    draw = ImageDraw.Draw(img)
+    for y in range(height):
+        t = y / max(1, height - 1)
+        r = int(10 + 16 * t)
+        g = int(18 + 36 * t)
+        b = int(38 + 78 * t)
+        draw.line([(0, y), (width, y)], fill=(r, g, b))
+
+    glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    cx, cy = width // 2, int(height * 0.48)
+    rx, ry = int(width * 0.36), int(height * 0.34)
+    for step in range(6, 0, -1):
+        alpha = int(14 * step)
+        gdraw.ellipse(
+            [(cx - rx * step // 6, cy - ry * step // 6), (cx + rx * step // 6, cy + ry * step // 6)],
+            fill=(30, 110, 235, alpha)
+        )
+    img = Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
+    img.save(out_png, "PNG")
+
+
+def draw_pill_badge(draw, x, y, w, h, fill_rgb, border_rgb, label, font):
+    radius = max(12, h // 2)
+    draw.rounded_rectangle([(x, y), (x + w, y + h)], radius=radius, fill=fill_rgb, outline=border_rgb, width=3)
+    bbox = draw.textbbox((0, 0), label, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    draw.text((x + (w - tw) // 2, y + (h - th) // 2 - 2), label, font=font, fill=(255, 255, 255))
+
+
+def create_card_clip(title_text, sub_text, voice_text, width, height, out_mp4, part_footer=""):
+    card_img, voice_mp3 = out_mp4 + ".png", out_mp4 + ".mp3"
+    build_fixed_blue_background(width, height, card_img)
+
+    img = Image.open(card_img).convert("RGB")
     draw = ImageDraw.Draw(img)
 
     font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    f_big = ImageFont.truetype(font_path, max(36, int(height * 0.08))) if os.path.exists(font_path) else ImageFont.load_default()
-    f_sub = ImageFont.truetype(font_path, max(24, int(height * 0.048))) if os.path.exists(font_path) else ImageFont.load_default()
+    f_title = ImageFont.truetype(font_path, max(34, int(height * 0.068))) if os.path.exists(font_path) else ImageFont.load_default()
+    f_sub = ImageFont.truetype(font_path, max(22, int(height * 0.04))) if os.path.exists(font_path) else ImageFont.load_default()
+    f_pill = ImageFont.truetype(font_path, max(20, int(height * 0.034))) if os.path.exists(font_path) else ImageFont.load_default()
 
-    bbox1 = draw.textbbox((0, 0), title_text, font=f_big)
-    tw1 = bbox1[2] - bbox1[0]
-    draw.text(((width - tw1) // 2, int(height * 0.34)), title_text, font=f_big, fill=(255, 220, 0))
+    pad = max(24, int(min(width, height) * 0.04))
+    draw.rounded_rectangle([(pad, pad), (width - pad, height - pad)], radius=24, outline=(96, 165, 250), width=4)
 
-    y = int(height * 0.50)
+    bbox1 = draw.textbbox((0, 0), title_text, font=f_title)
+    draw.text(((width - (bbox1[2] - bbox1[0])) // 2, int(height * 0.16)), title_text, font=f_title, fill=(255, 220, 0), stroke_width=4, stroke_fill=(0, 0, 0))
+
+    y = int(height * 0.30)
     for ln in sub_text.splitlines():
         bbox2 = draw.textbbox((0, 0), ln, font=f_sub)
-        tw2, th2 = bbox2[2] - bbox2[0], bbox2[3] - bbox2[1]
-        draw.text(((width - tw2) // 2, y), ln, font=f_sub, fill=(255, 255, 255))
-        y += th2 + 16
+        draw.text(((width - (bbox2[2] - bbox2[0])) // 2, y), ln, font=f_sub, fill=(241, 245, 249), stroke_width=2, stroke_fill=(0, 0, 0))
+        y += (bbox2[3] - bbox2[1]) + 14
+
+    pill_h = max(52, int(height * 0.085))
+    pill_w = max(170, int(width * 0.21))
+    gap = max(20, int(width * 0.03))
+    total_w = pill_w * 3 + gap * 2
+    start_x = (width - total_w) // 2
+    pill_y = int(height * 0.56)
+
+    draw_pill_badge(draw, start_x, pill_y, pill_w, pill_h, (37, 99, 235), (147, 197, 253), "LIKE", f_pill)
+    draw_pill_badge(draw, start_x + pill_w + gap, pill_y, pill_w, pill_h, (220, 38, 38), (254, 202, 202), "SUBSCRIBE", f_pill)
+    draw_pill_badge(draw, start_x + (pill_w + gap) * 2, pill_y, pill_w, pill_h, (15, 118, 110), (153, 246, 228), "COMMENT", f_pill)
+
+    if part_footer:
+        bbox3 = draw.textbbox((0, 0), part_footer, font=f_sub)
+        draw.text(
+            ((width - (bbox3[2] - bbox3[0])) // 2, int(height * 0.76)),
+            part_footer,
+            font=f_sub,
+            fill=(253, 224, 71),
+            stroke_width=3,
+            stroke_fill=(0, 0, 0),
+        )
 
     img.save(card_img, "PNG")
 
     ok = asyncio.run(tts_one(voice_text, voice_mp3))
     if ok and os.path.exists(voice_mp3):
-        dur = max(3.5, get_duration(voice_mp3) + 0.5)
-        run_cmd([
-            "ffmpeg", "-y",
-            "-loop", "1", "-t", f"{dur:.3f}", "-i", card_img,
-            "-i", voice_mp3,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-            "-shortest", out_mp4
-        ])
+        dur = max(4.0, get_duration(voice_mp3) + 0.6)
+        run_cmd(["ffmpeg", "-y", "-loop", "1", "-t", f"{dur:.3f}", "-i", card_img, "-i", voice_mp3, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2", "-shortest", out_mp4])
     else:
-        run_cmd([
-            "ffmpeg", "-y",
-            "-loop", "1", "-t", "3.5", "-i", card_img,
-            "-f", "lavfi", "-t", "3.5", "-i", "anullsrc=r=44100:cl=stereo",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-shortest", out_mp4
-        ])
-
+        run_cmd(["ffmpeg", "-y", "-loop", "1", "-t", "4.0", "-i", card_img, "-f", "lavfi", "-t", "4.0", "-i", "anullsrc=r=44100:cl=stereo", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", out_mp4])
     for f in (card_img, voice_mp3):
         if os.path.exists(f):
             os.remove(f)
 
 
 def get_video_resolution(video_path):
-    cmd = [
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", video_path
-    ]
-    out = run_cmd(cmd).strip()
+    out = run_cmd(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", video_path]).strip()
     w, h = out.split("x")
     return int(w), int(h)
 
@@ -536,26 +567,29 @@ def attach_intro_outro(main_mp4, part_num, total_parts, work_dir, out_final_mp4)
     intro_mp4 = os.path.join(work_dir, f"intro_{part_num}.mp4")
     outro_mp4 = os.path.join(work_dir, f"outro_{part_num}.mp4")
 
-    intro_title = "AI DUBBED DISCLAIMER"
-    intro_sub = "This video is AI-dubbed in English.\nLike & Subscribe for more episodes!"
-    intro_voice = "This video is AI dubbed in English. If you enjoy the story, please like and subscribe to the channel."
-    create_card_clip(intro_title, intro_sub, intro_voice, w, h, intro_mp4)
+    create_card_clip(
+        FIXED_INTRO_TITLE,
+        FIXED_INTRO_SUB,
+        FIXED_INTRO_VOICE,
+        w, h, intro_mp4, part_footer=""
+    )
 
     if part_num < total_parts:
-        outro_title = f"PART {part_num + 1} COMING TOMORROW!"
-        outro_sub = "Subscribe & turn on notifications\nso you don't miss the next part!"
-        outro_voice = f"Part {part_num + 1} is coming tomorrow. Subscribe and turn on the bell icon so you do not miss it."
+        outro_voice = f"{FIXED_OUTRO_VOICE} Part {part_num + 1} is coming soon."
+        outro_footer = f"NEXT: PART {part_num + 1} COMING SOON"
     else:
-        outro_title = "THANK YOU FOR WATCHING!"
-        outro_sub = "Like & Subscribe for more\nepic cultivation stories!"
-        outro_voice = "Thank you for watching. Please like and subscribe for more epic stories."
-    create_card_clip(outro_title, outro_sub, outro_voice, w, h, outro_mp4)
+        outro_voice = f"{FIXED_OUTRO_VOICE} Story finale."
+        outro_footer = "FINALE — MORE STORIES COMING SOON"
+
+    create_card_clip(
+        FIXED_OUTRO_TITLE,
+        FIXED_OUTRO_SUB,
+        outro_voice,
+        w, h, outro_mp4, part_footer=outro_footer
+    )
 
     run_cmd([
-        "ffmpeg", "-y",
-        "-i", intro_mp4,
-        "-i", main_mp4,
-        "-i", outro_mp4,
+        "ffmpeg", "-y", "-i", intro_mp4, "-i", main_mp4, "-i", outro_mp4,
         "-filter_complex",
         "[0:v]setsar=1[v0];[1:v]setsar=1[v1];[2:v]setsar=1[v2];"
         "[0:a]aresample=44100,aformat=channel_layouts=stereo[a0];"
@@ -564,87 +598,79 @@ def attach_intro_outro(main_mp4, part_num, total_parts, work_dir, out_final_mp4)
         "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[outv][outa]",
         "-map", "[outv]", "-map", "[outa]",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
-        out_final_mp4
+        "-c:a", "aac", "-b:a", "192k", out_final_mp4
     ])
 
 
 def get_youtube_client():
     if not TOKEN_JSON_2:
         raise RuntimeError("TOKEN_JSON_2 secret is missing.")
-    token_data = json.loads(TOKEN_JSON_2)
-    creds = Credentials.from_authorized_user_info(token_data)
+    creds = Credentials.from_authorized_user_info(json.loads(TOKEN_JSON_2))
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
     return build("youtube", "v3", credentials=creds)
 
 
 def upload_to_youtube(youtube, video_path, thumb_path, meta):
+    lang_code = "en" if TARGET_LANG == "en" else "hi"
     body = {
         "snippet": {
             "title": meta["title"][:98],
             "description": meta["description"][:4900],
-            "tags": meta.get("tags", [])[:15],
+            "tags": meta.get("tags", [])[:20],
             "categoryId": "24",
+            "defaultLanguage": lang_code,
+            "defaultAudioLanguage": lang_code,
         },
         "status": {
             "privacyStatus": "private",
+            "embeddable": True,
+            "publicStatsViewable": True,
             "selfDeclaredMadeForKids": False,
+            "containsSyntheticMedia": True,
         },
     }
     media = MediaFileUpload(video_path, chunksize=5 * 1024 * 1024, resumable=True)
     req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    resp = None
-    retry = 0
-    max_retries = 5
-
+    resp, retry = None, 0
     while resp is None:
         try:
             status, resp = req.next_chunk()
             if status:
                 print(f"Upload progress: {int(status.progress() * 100)}%")
                 retry = 0
-        except (BrokenPipeError, ConnectionResetError, OSError, Exception) as e:
+        except Exception as e:
             retry += 1
-            if retry > max_retries:
-                raise RuntimeError(f"Upload failed after {max_retries} retries: {e}")
-            wait_s = 10 * retry
-            print(f"[Upload Warning] Network error ({e}). Retry {retry}/{max_retries} in {wait_s}s...")
-            time.sleep(wait_s)
-
+            if retry > 5:
+                raise RuntimeError(f"Upload failed after 5 retries: {e}")
+            time.sleep(10 * retry)
     vid_id = resp["id"]
     print(f"Uploaded video ID: https://youtu.be/{vid_id}")
-
     if os.path.exists(thumb_path):
         try:
-            youtube.thumbnails().set(
-                videoId=vid_id,
-                media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg")
-            ).execute()
-            print("Thumbnail uploaded successfully.")
+            youtube.thumbnails().set(videoId=vid_id, media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg")).execute()
+            print("High-CTR Thumbnail uploaded successfully!")
         except Exception as e:
             print(f"[Thumbnail Warning] {e}")
 
 
 def process_one_part(part_mp4, part_num, total_parts, youtube):
+    t_start = time.time()
     part_dir = os.path.join(WORK_DIR, f"part_{part_num}")
     temp_dir = os.path.join(part_dir, "tmp_segs")
     os.makedirs(temp_dir, exist_ok=True)
     total_dur = get_duration(part_mp4)
-    print(f"=== START PART {part_num}/{total_parts} ({total_dur/60:.1f} min, BGM MIX + WHISPER EXACT SYNC) ===")
+    print(f"=== START PART {part_num}/{total_parts} ({total_dur/60:.1f} min) ===")
 
     full_orig_wav = os.path.join(part_dir, "orig_full.wav")
-    run_cmd([
-        "ffmpeg", "-y", "-i", part_mp4,
-        "-vn", "-ac", "1", "-ar", "16000", full_orig_wav
-    ])
-
+    run_cmd(["ffmpeg", "-y", "-i", part_mp4, "-vn", "-ac", "1", "-ar", "16000", full_orig_wav])
     raw_segs = transcribe_with_whisper(full_orig_wav)
     if os.path.exists(full_orig_wav):
         os.remove(full_orig_wav)
 
-    translated_segs = translate_all_segments(raw_segs, batch_size=10)
-    sample_script = " ".join([s["text"] for s in translated_segs[:60]])
+    translated_segs = translate_all_segments(raw_segs, batch_size=12)
+    sample_script = " ".join([s["text"] for s in translated_segs[:80]])
+    chapters_text = build_chapters(translated_segs, total_dur)
 
     merged_audio = os.path.join(part_dir, "merged_dub.wav")
     build_synced_audio_track(translated_segs, total_dur, merged_audio, temp_dir)
@@ -652,35 +678,21 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     main_dub_mp4 = os.path.join(part_dir, f"main_part_{part_num}.mp4")
     if BG_VOLUME > 0:
         run_cmd([
-            "ffmpeg", "-y",
-            "-i", part_mp4,
-            "-i", merged_audio,
-            "-filter_complex",
-            f"[0:a]volume={BG_VOLUME}[bg];[1:a]volume=1.0[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]",
-            "-map", "0:v:0", "-map", "[outa]",
-            "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "192k",
-            "-shortest", main_dub_mp4
+            "ffmpeg", "-y", "-i", part_mp4, "-i", merged_audio,
+            "-filter_complex", f"[0:a]volume={BG_VOLUME}[bg];[1:a]volume=1.0[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]",
+            "-map", "0:v:0", "-map", "[outa]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", main_dub_mp4
         ])
     else:
-        run_cmd([
-            "ffmpeg", "-y",
-            "-i", part_mp4,
-            "-i", merged_audio,
-            "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "192k",
-            "-shortest", main_dub_mp4
-        ])
+        run_cmd(["ffmpeg", "-y", "-i", part_mp4, "-i", merged_audio, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", main_dub_mp4])
 
     final_mp4 = os.path.join(part_dir, f"final_part_{part_num}.mp4")
-    print(f"Adding Intro (AI Disclaimer + Like/Sub) & Outro (Part {part_num + 1} Tomorrow)...")
     attach_intro_outro(main_dub_mp4, part_num, total_parts, part_dir, final_mp4)
 
-    meta = generate_metadata_with_gemini(part_num, total_parts, sample_script)
+    meta = generate_metadata_with_gemini(part_num, total_parts, sample_script, chapters_text)
     thumb_jpg = os.path.join(part_dir, f"thumb_{part_num}.jpg")
-    make_thumbnail(main_dub_mp4, meta.get("hook", "10X POWER"), meta.get("thumb_prompt", ""), thumb_jpg)
+    make_thumbnail(main_dub_mp4, meta.get("hook", "GOD AWAKENED"), meta.get("thumb_prompt", ""), thumb_jpg)
     upload_to_youtube(youtube, final_mp4, thumb_jpg, meta)
+    print(f"=== FINISHED PART {part_num} IN {(time.time() - t_start)/60:.1f} MIN ===")
 
 
 def main():
@@ -695,19 +707,17 @@ def main():
 
     total_dur = get_duration(raw_video)
     num_parts = max(1, math.ceil(total_dur / PART_SEC))
-    print(f"Total Duration: {total_dur/3600:.2f} hours -> Splitting into {num_parts} part(s) of 1 hour each.")
-    print(f"Starting from Part {START_PART}/{num_parts}...")
+    if START_PART > num_parts:
+        raise RuntimeError(f"START_PART={START_PART} exceeds total parts ({num_parts}).")
 
+    end_part = min(num_parts, START_PART + MAX_PARTS_PER_RUN - 1)
     youtube = get_youtube_client()
 
-    for p in range(START_PART - 1, num_parts):
+    for p in range(START_PART - 1, end_part):
         part_mp4 = os.path.join(WORK_DIR, f"src_part_{p+1}.mp4")
         start_s = p * PART_SEC
         dur_s = min(PART_SEC, total_dur - start_s)
-        run_cmd([
-            "ffmpeg", "-y", "-ss", str(start_s), "-t", str(dur_s),
-            "-i", raw_video, "-c", "copy", part_mp4
-        ])
+        run_cmd(["ffmpeg", "-y", "-ss", str(start_s), "-t", str(dur_s), "-i", raw_video, "-c", "copy", part_mp4])
         process_one_part(part_mp4, p + 1, num_parts, youtube)
         if os.path.exists(part_mp4):
             os.remove(part_mp4)
