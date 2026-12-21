@@ -24,6 +24,10 @@ TOKEN_JSON_2 = os.environ.get("TOKEN_JSON_2", "").strip()
 INPUT_URL = os.environ.get("INPUT", "").strip()
 TARGET_LANG = os.environ.get("LANGUAGE", "en").strip().lower()
 
+# Part 1 pehle hi upload ho chuka hai, isliye 2 se chalu hoga.
+# Naye video ke liye isko 1 kar dena.
+START_PART = int(os.environ.get("START_PART", "2"))
+
 PART_SEC = 3600       # 1 hour per part
 CHUNK_SEC = 180       # 3 min chunks for accurate sync
 MAX_ATEMPO = 1.35     # Maximum speed-up limit for audio sync
@@ -322,13 +326,26 @@ def upload_to_youtube(youtube, video_path, thumb_path, meta):
             "selfDeclaredMadeForKids": False,
         },
     }
-    media = MediaFileUpload(video_path, chunksize=10 * 1024 * 1024, resumable=True)
+    media = MediaFileUpload(video_path, chunksize=5 * 1024 * 1024, resumable=True)
     req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
     resp = None
+    retry = 0
+    max_retries = 5
+
     while resp is None:
-        status, resp = req.next_chunk()
-        if status:
-            print(f"Upload progress: {int(status.progress() * 100)}%")
+        try:
+            status, resp = req.next_chunk()
+            if status:
+                print(f"Upload progress: {int(status.progress() * 100)}%")
+                retry = 0
+        except (BrokenPipeError, ConnectionResetError, OSError, Exception) as e:
+            retry += 1
+            if retry > max_retries:
+                raise RuntimeError(f"Upload failed after {max_retries} retries: {e}")
+            wait_s = 10 * retry
+            print(f"[Upload Warning] Network error ({e}). Retry {retry}/{max_retries} in {wait_s}s...")
+            time.sleep(wait_s)
+
     vid_id = resp["id"]
     print(f"Uploaded video ID: https://youtu.be/{vid_id}")
 
@@ -421,10 +438,11 @@ def main():
     total_dur = get_duration(raw_video)
     num_parts = max(1, math.ceil(total_dur / PART_SEC))
     print(f"Total Duration: {total_dur/3600:.2f} hours -> Splitting into {num_parts} part(s) of 1 hour each.")
+    print(f"Starting from Part {START_PART}/{num_parts}...")
 
     youtube = get_youtube_client()
 
-    for p in range(num_parts):
+    for p in range(START_PART - 1, num_parts):
         part_mp4 = os.path.join(WORK_DIR, f"src_part_{p+1}.mp4")
         start_s = p * PART_SEC
         dur_s = min(PART_SEC, total_dur - start_s)
