@@ -42,7 +42,14 @@ GEMINI_MODELS = [
 
 
 def run_cmd(cmd):
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace"
+    )
     if res.returncode != 0:
         raise RuntimeError(f"Command failed: {' '.join(cmd)}\n{res.stderr[-1500:]}")
     return res.stdout
@@ -319,7 +326,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
             os.remove(orig_wav)
 
     concat_txt = os.path.join(part_dir, "concat.txt")
-    with open(concat_txt, "w") as f:
+    with open(concat_txt, "w", encoding="utf-8") as f:
         for w in chunk_wavs:
             f.write(f"file '{os.path.abspath(w)}'\n")
 
@@ -330,7 +337,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     ])
 
     final_mp4 = os.path.join(part_dir, f"final_part_{part_num}.mp4")
-    # Original video visuals remain 100% untouched (-c:v copy)
+    # Original video visuals remain untouched (-c:v copy)
     run_cmd([
         "ffmpeg", "-y",
         "-i", part_mp4,
@@ -378,3 +385,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
