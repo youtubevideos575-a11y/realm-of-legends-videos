@@ -31,7 +31,7 @@ START_PART = int(os.environ.get("START_PART", "1"))
 
 PART_SEC = 3600       # 1 hour per part
 MAX_ATEMPO = 1.55     # Speed-up limit (natural sound + exact fit)
-BG_VOLUME = 0.15      # Original BGM/SFX ki halki aawaz (0.0 = band, 0.15 = mast balance)
+BG_VOLUME = 0.08      # Original BGM/SFX ki halki aawaz (0.0 = band, 0.08 = halka balance)
 WORK_DIR = "work_dub"
 
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "base").strip()
@@ -114,7 +114,7 @@ def call_gemini_rest(parts, timeout=180):
     for model in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
         payload = {"contents": [{"parts": parts}]}
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 r = requests.post(url, json=payload, timeout=timeout)
                 if r.status_code == 200:
@@ -127,10 +127,10 @@ def call_gemini_rest(parts, timeout=180):
                     if not resp_parts:
                         return ""
                     return resp_parts[0].get("text", "")
-                elif r.status_code == 503:
-                    last_err = f"{model} HTTP 503"
-                    print(f"[Gemini Warning] {last_err} (retrying...)")
-                    time.sleep(3)
+                elif r.status_code in (429, 503):
+                    last_err = f"{model} HTTP {r.status_code}"
+                    print(f"[Gemini Warning] {last_err} (retrying {attempt+1}/3...)")
+                    time.sleep(3 * (attempt + 1))
                 else:
                     last_err = f"{model} HTTP {r.status_code}"
                     print(f"[Gemini Warning] {last_err}")
@@ -173,8 +173,16 @@ def transcribe_with_whisper(audio_wav):
     return results
 
 
+def translate_single_line(src_text, dur):
+    lang_name = "English" if TARGET_LANG == "en" else "Hindi"
+    prompt = f"Translate this donghua dialogue into one short, natural {lang_name} line (fits in {dur:.1f}s). Return ONLY the translated line, no quotes or notes:\n{src_text}"
+    raw = call_gemini_rest([{"text": prompt}], timeout=60).strip()
+    raw = raw.splitlines()[0].strip() if raw else ""
+    return raw.strip('"').strip("'")
+
+
 def translate_batch_with_gemini(batch_segments):
-    """Whisper ke exact timestamps ko chhuye bina sirf text ko chhote, punchy dialogue mein badalta hai."""
+    """Whisper ke exact timestamps ko chhuye bina sirf text ko chhote dialogue mein badalta hai."""
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     items = []
     for i, s in enumerate(batch_segments):
@@ -182,8 +190,8 @@ def translate_batch_with_gemini(batch_segments):
         items.append({"id": i, "dur": round(dur, 2), "text": s["src_text"]})
 
     prompt = f"""
-You are an expert 3D donghua dubbing translator (matching tight lip-sync timing like top Portuguese/English donghua dubs).
-Translate each dialogue item into very SHORT, natural, punchy {lang_name} that finishes STRICTLY inside its "dur" (duration in seconds).
+You are an expert 3D donghua dubbing translator.
+Translate each dialogue item into very SHORT, natural, punchy {lang_name} that finishes inside its "dur" (duration in seconds).
 
 Input JSON:
 {json.dumps(items, ensure_ascii=False)}
@@ -193,34 +201,29 @@ Return STRICT JSON array ONLY with the SAME "id" values (no markdown fences, no 
   {{"id": 0, "text": "Short punchy translated line"}},
   {{"id": 1, "text": "Next line"}}
 ]
-RULES:
-- Every line MUST be brief so it is spoken naturally inside "dur" seconds.
-- Do NOT repeat sentences or words.
-- Do NOT merge or skip IDs.
 """
     raw = call_gemini_rest([{"text": prompt}], timeout=120).strip()
-    if not raw:
-        return {}
-    raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
-    parsed = None
-    try:
-        parsed = json.loads(raw)
-    except Exception:
-        m = re.search(r"\[.*\]", raw, flags=re.DOTALL)
-        if m:
-            try:
-                parsed = json.loads(m.group(0))
-            except Exception:
-                pass
     mapping = {}
-    if isinstance(parsed, list):
-        for row in parsed:
-            if isinstance(row, dict) and "id" in row and "text" in row:
-                mapping[int(row["id"])] = str(row["text"]).strip()
+    if raw:
+        raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+        parsed = None
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            m = re.search(r"\[.*\]", raw, flags=re.DOTALL)
+            if m:
+                try:
+                    parsed = json.loads(m.group(0))
+                except Exception:
+                    pass
+        if isinstance(parsed, list):
+            for row in parsed:
+                if isinstance(row, dict) and "id" in row and "text" in row:
+                    mapping[int(row["id"])] = str(row["text"]).strip()
     return mapping
 
 
-def translate_all_segments(segments, batch_size=25):
+def translate_all_segments(segments, batch_size=10):
     translated = []
     total = len(segments)
     for start_idx in range(0, total, batch_size):
@@ -229,6 +232,10 @@ def translate_all_segments(segments, batch_size=25):
         mapping = translate_batch_with_gemini(batch)
         for local_i, seg in enumerate(batch):
             en_text = mapping.get(local_i, "").strip()
+            # Agar batch se koi line miss ho jaye to single-line fallback chalayega
+            if not en_text:
+                dur = max(0.4, seg["end"] - seg["start"])
+                en_text = translate_single_line(seg["src_text"], dur)
             if en_text:
                 translated.append({
                     "start": seg["start"],
@@ -236,6 +243,7 @@ def translate_all_segments(segments, batch_size=25):
                     "text": en_text,
                 })
         time.sleep(1)
+    print(f"Total translated lines ready for TTS: {len(translated)}/{total}")
     return translated
 
 
@@ -393,7 +401,6 @@ def make_silence(target_dur, out_wav):
 
 
 def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
-    """EXACT MILLISECOND TIMELINE: No drift, no overlapping voices."""
     if not segments:
         make_silence(total_dur, out_wav)
         return
@@ -412,14 +419,12 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
             continue
         end_t = min(end_t, total_dur)
 
-        # Gap silence before dialogue
         gap_dur = start_t - cursor
         if gap_dur > 0.02:
             gap_wav = os.path.join(temp_dir, f"gap_{j:05d}.wav")
             make_silence(gap_dur, gap_wav)
             timeline_files.append(gap_wav)
 
-        # Dialogue audio fitted strictly inside slot_dur
         slot_dur = end_t - start_t
         raw_mp3 = os.path.join(temp_dir, f"s_{j:05d}.mp3")
         fitted_wav = os.path.join(temp_dir, f"f_{j:05d}.wav")
@@ -628,27 +633,22 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     total_dur = get_duration(part_mp4)
     print(f"=== START PART {part_num}/{total_parts} ({total_dur/60:.1f} min, BGM MIX + WHISPER EXACT SYNC) ===")
 
-    # 1. Extract audio for Whisper
     full_orig_wav = os.path.join(part_dir, "orig_full.wav")
     run_cmd([
         "ffmpeg", "-y", "-i", part_mp4,
         "-vn", "-ac", "1", "-ar", "16000", full_orig_wav
     ])
 
-    # 2. Exact speech timestamps with faster-whisper
     raw_segs = transcribe_with_whisper(full_orig_wav)
     if os.path.exists(full_orig_wav):
         os.remove(full_orig_wav)
 
-    # 3. Short, punchy translation (timestamps locked)
-    translated_segs = translate_all_segments(raw_segs, batch_size=25)
+    translated_segs = translate_all_segments(raw_segs, batch_size=10)
     sample_script = " ".join([s["text"] for s in translated_segs[:60]])
 
-    # 4. Build synced dub track
     merged_audio = os.path.join(part_dir, "merged_dub.wav")
     build_synced_audio_track(translated_segs, total_dur, merged_audio, temp_dir)
 
-    # 5. Merge video + dub voice (100%) + original BGM/SFX (15%)
     main_dub_mp4 = os.path.join(part_dir, f"main_part_{part_num}.mp4")
     if BG_VOLUME > 0:
         run_cmd([
