@@ -3,6 +3,7 @@ import re
 import json
 import math
 import time
+import base64
 import shutil
 import asyncio
 import subprocess
@@ -29,10 +30,10 @@ TARGET_LANG = os.environ.get("LANGUAGE", "en").strip().lower()
 START_PART = int(os.environ.get("START_PART", "1"))
 
 PART_SEC = 3600       # 1 hour per part
-MAX_ATEMPO = 1.45     # Speed-up limit so dialogue finishes inside its exact window
+MAX_ATEMPO = 1.55     # Speed-up limit (natural sound + exact fit)
+BG_VOLUME = 0.15      # Original BGM/SFX ki halki aawaz (0.0 = band, 0.15 = mast balance)
 WORK_DIR = "work_dub"
 
-# Whisper model (GitHub Actions CPU ke liye "base" fast aur accurate hai)
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "base").strip()
 WHISPER_MODEL = None
 
@@ -150,7 +151,7 @@ def transcribe_with_whisper(audio_wav):
         audio_wav,
         beam_size=5,
         vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=400),
+        vad_parameters=dict(min_silence_duration_ms=250),
     )
     print(f"Detected source language: {info.language} (prob {info.language_probability:.2f})")
     results = []
@@ -173,7 +174,7 @@ def transcribe_with_whisper(audio_wav):
 
 
 def translate_batch_with_gemini(batch_segments):
-    """Whisper ke exact timestamps ko chhuye bina sirf text ko English/Hindi mein translate karta hai."""
+    """Whisper ke exact timestamps ko chhuye bina sirf text ko chhote, punchy dialogue mein badalta hai."""
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     items = []
     for i, s in enumerate(batch_segments):
@@ -181,20 +182,20 @@ def translate_batch_with_gemini(batch_segments):
         items.append({"id": i, "dur": round(dur, 2), "text": s["src_text"]})
 
     prompt = f"""
-You are a professional 3D donghua dubbing translator.
-Translate each dialogue item into natural, concise {lang_name} that fits comfortably inside its "dur" (duration in seconds).
+You are an expert 3D donghua dubbing translator (matching tight lip-sync timing like top Portuguese/English donghua dubs).
+Translate each dialogue item into very SHORT, natural, punchy {lang_name} that finishes STRICTLY inside its "dur" (duration in seconds).
 
 Input JSON:
 {json.dumps(items, ensure_ascii=False)}
 
 Return STRICT JSON array ONLY with the SAME "id" values (no markdown fences, no extra notes):
 [
-  {{"id": 0, "text": "Short natural translated line"}},
+  {{"id": 0, "text": "Short punchy translated line"}},
   {{"id": 1, "text": "Next line"}}
 ]
 RULES:
-- Keep every line SHORT so it finishes within its "dur" seconds.
-- Do NOT repeat sentences.
+- Every line MUST be brief so it is spoken naturally inside "dur" seconds.
+- Do NOT repeat sentences or words.
 - Do NOT merge or skip IDs.
 """
     raw = call_gemini_rest([{"text": prompt}], timeout=120).strip()
@@ -387,98 +388,80 @@ async def tts_one(text, out_mp3):
 def make_silence(target_dur, out_wav):
     run_cmd([
         "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
-        "-t", f"{max(target_dur, 0.1):.3f}", out_wav
+        "-t", f"{max(target_dur, 0.05):.3f}", out_wav
     ])
 
 
 def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
-    """Har dialogue ko Whisper ke exact start millisecond par windows mein mix karta hai."""
+    """EXACT MILLISECOND TIMELINE: No drift, no overlapping voices."""
     if not segments:
         make_silence(total_dur, out_wav)
         return
 
-    print(f"Synthesizing & placing {len(segments)} exact-synced voice lines...")
-    # 60-second windows mein mix karte hain taaki ffmpeg command kabhi lambi na ho
-    WIN_SEC = 60.0
-    num_wins = max(1, math.ceil(total_dur / WIN_SEC))
-    win_wavs = []
+    print(f"Building EXACT timeline for {len(segments)} voice lines...")
+    segments = sorted(segments, key=lambda x: x["start"])
+    timeline_files = []
+    cursor = 0.0
 
-    for w_idx in range(num_wins):
-        w_start = w_idx * WIN_SEC
-        w_end = min(total_dur, w_start + WIN_SEC)
-        w_dur = max(0.1, w_end - w_start)
-        w_segs = [s for s in segments if s["start"] >= w_start and s["start"] < w_end]
-        win_out = os.path.join(temp_dir, f"win_{w_idx:03d}.wav")
-
-        if not w_segs:
-            make_silence(w_dur, win_out)
-            win_wavs.append(win_out)
+    for j, seg in enumerate(segments):
+        start_t = max(cursor, float(seg["start"]))
+        end_t = float(seg["end"])
+        if start_t >= total_dur - 0.1:
+            break
+        if end_t <= start_t + 0.15:
             continue
+        end_t = min(end_t, total_dur)
 
-        seg_files = []
-        for j, seg in enumerate(w_segs):
-            raw_mp3 = os.path.join(temp_dir, f"w{w_idx}_s{j}.mp3")
-            fitted_wav = os.path.join(temp_dir, f"w{w_idx}_s{j}.wav")
-            ok = asyncio.run(tts_one(seg["text"], raw_mp3))
-            if not ok or not os.path.exists(raw_mp3):
-                continue
+        # Gap silence before dialogue
+        gap_dur = start_t - cursor
+        if gap_dur > 0.02:
+            gap_wav = os.path.join(temp_dir, f"gap_{j:05d}.wav")
+            make_silence(gap_dur, gap_wav)
+            timeline_files.append(gap_wav)
 
+        # Dialogue audio fitted strictly inside slot_dur
+        slot_dur = end_t - start_t
+        raw_mp3 = os.path.join(temp_dir, f"s_{j:05d}.mp3")
+        fitted_wav = os.path.join(temp_dir, f"f_{j:05d}.wav")
+        ok = asyncio.run(tts_one(seg["text"], raw_mp3))
+
+        if ok and os.path.exists(raw_mp3):
             tts_dur = get_duration(raw_mp3)
-            if tts_dur <= 0.1:
-                os.remove(raw_mp3)
-                continue
-
-            slot_dur = max(0.4, seg["end"] - seg["start"])
-            ratio = tts_dur / slot_dur
-            if ratio > 1.0:
-                atempo = min(ratio, MAX_ATEMPO)
-                af = f"atempo={atempo:.4f}"
+            if tts_dur > 0.1:
+                ratio = tts_dur / slot_dur
+                if ratio > 1.0:
+                    atempo = min(ratio, MAX_ATEMPO)
+                    af = f"atempo={atempo:.4f},apad=whole_dur={slot_dur:.3f}"
+                else:
+                    af = f"apad=whole_dur={slot_dur:.3f}"
+                run_cmd([
+                    "ffmpeg", "-y", "-i", raw_mp3,
+                    "-af", af,
+                    "-t", f"{slot_dur:.3f}",
+                    "-ar", "24000", "-ac", "1",
+                    fitted_wav
+                ])
+                timeline_files.append(fitted_wav)
             else:
-                af = "anull"
-
-            run_cmd([
-                "ffmpeg", "-y", "-i", raw_mp3,
-                "-af", af,
-                "-ar", "24000", "-ac", "1",
-                fitted_wav
-            ])
+                make_silence(slot_dur, fitted_wav)
+                timeline_files.append(fitted_wav)
             os.remove(raw_mp3)
-            delay_ms = max(0, int((seg["start"] - w_start) * 1000))
-            seg_files.append((fitted_wav, delay_ms))
-
-        if not seg_files:
-            make_silence(w_dur, win_out)
         else:
-            inputs = ["-f", "lavfi", "-t", f"{w_dur:.3f}", "-i", "anullsrc=r=24000:cl=mono"]
-            filter_parts = []
-            mix_labels = ["[0:a]"]
-            for idx, (f_path, d_ms) in enumerate(seg_files, start=1):
-                inputs.extend(["-i", f_path])
-                filter_parts.append(f"[{idx}:a]adelay={d_ms}|{d_ms}[a{idx}]")
-                mix_labels.append(f"[a{idx}]")
+            make_silence(slot_dur, fitted_wav)
+            timeline_files.append(fitted_wav)
 
-            n_inputs = len(mix_labels)
-            filter_parts.append(
-                f"{''.join(mix_labels)}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0[outa]"
-            )
-            run_cmd([
-                "ffmpeg", "-y", *inputs,
-                "-filter_complex", ";".join(filter_parts),
-                "-map", "[outa]",
-                "-t", f"{w_dur:.3f}",
-                "-ar", "24000", "-ac", "1",
-                win_out
-            ])
-            for f_path, _ in seg_files:
-                if os.path.exists(f_path):
-                    os.remove(f_path)
+        cursor = end_t
 
-        win_wavs.append(win_out)
+    if cursor < total_dur - 0.02:
+        tail_wav = os.path.join(temp_dir, "tail.wav")
+        make_silence(total_dur - cursor, tail_wav)
+        timeline_files.append(tail_wav)
 
-    concat_txt = os.path.join(temp_dir, "win_concat.txt")
+    concat_txt = os.path.join(temp_dir, "timeline.txt")
     with open(concat_txt, "w", encoding="utf-8") as f:
-        for wp in win_wavs:
+        for wp in timeline_files:
             f.write(f"file '{os.path.abspath(wp)}'\n")
+
     run_cmd([
         "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt,
         "-c", "copy", out_wav
@@ -643,9 +626,9 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     temp_dir = os.path.join(part_dir, "tmp_segs")
     os.makedirs(temp_dir, exist_ok=True)
     total_dur = get_duration(part_mp4)
-    print(f"=== START PART {part_num}/{total_parts} ({total_dur/60:.1f} min, WHISPER EXACT SYNC) ===")
+    print(f"=== START PART {part_num}/{total_parts} ({total_dur/60:.1f} min, BGM MIX + WHISPER EXACT SYNC) ===")
 
-    # 1. Extract full part audio for faster-whisper
+    # 1. Extract audio for Whisper
     full_orig_wav = os.path.join(part_dir, "orig_full.wav")
     run_cmd([
         "ffmpeg", "-y", "-i", part_mp4,
@@ -657,7 +640,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     if os.path.exists(full_orig_wav):
         os.remove(full_orig_wav)
 
-    # 3. Translate text ONLY (timestamps locked)
+    # 3. Short, punchy translation (timestamps locked)
     translated_segs = translate_all_segments(raw_segs, batch_size=25)
     sample_script = " ".join([s["text"] for s in translated_segs[:60]])
 
@@ -665,17 +648,30 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     merged_audio = os.path.join(part_dir, "merged_dub.wav")
     build_synced_audio_track(translated_segs, total_dur, merged_audio, temp_dir)
 
-    # 5. Merge video + exact synced dub audio
+    # 5. Merge video + dub voice (100%) + original BGM/SFX (15%)
     main_dub_mp4 = os.path.join(part_dir, f"main_part_{part_num}.mp4")
-    run_cmd([
-        "ffmpeg", "-y",
-        "-i", part_mp4,
-        "-i", merged_audio,
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "192k",
-        "-shortest", main_dub_mp4
-    ])
+    if BG_VOLUME > 0:
+        run_cmd([
+            "ffmpeg", "-y",
+            "-i", part_mp4,
+            "-i", merged_audio,
+            "-filter_complex",
+            f"[0:a]volume={BG_VOLUME}[bg];[1:a]volume=1.0[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]",
+            "-map", "0:v:0", "-map", "[outa]",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k",
+            "-shortest", main_dub_mp4
+        ])
+    else:
+        run_cmd([
+            "ffmpeg", "-y",
+            "-i", part_mp4,
+            "-i", merged_audio,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k",
+            "-shortest", main_dub_mp4
+        ])
 
     final_mp4 = os.path.join(part_dir, f"final_part_{part_num}.mp4")
     print(f"Adding Intro (AI Disclaimer + Like/Sub) & Outro (Part {part_num + 1} Tomorrow)...")
