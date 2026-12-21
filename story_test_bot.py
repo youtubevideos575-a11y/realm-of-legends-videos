@@ -8,7 +8,6 @@ import shutil
 import asyncio
 import subprocess
 import requests
-from concurrent.futures import ThreadPoolExecutor
 
 import gdown
 import edge_tts
@@ -20,17 +19,18 @@ from googleapiclient.http import MediaFileUpload
 
 # ================= CONFIG =================
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
+CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
 TOKEN_JSON_2 = os.environ.get("TOKEN_JSON_2", "").strip()
 INPUT_URL = os.environ.get("INPUT", "").strip()
 TARGET_LANG = os.environ.get("LANGUAGE", "en").strip().lower()
 
-# Part 1 pehle hi upload ho chuka hai, isliye 2 se chalu hoga.
-# Naye video ke liye isko 1 kar dena.
-START_PART = int(os.environ.get("START_PART", "2"))
+# Part 1 se shuru karne ke liye 1 set kiya hai
+START_PART = int(os.environ.get("START_PART", "1"))
 
 PART_SEC = 3600       # 1 hour per part
-CHUNK_SEC = 180       # 3 min chunks for accurate sync
-MAX_ATEMPO = 1.35     # Maximum speed-up limit for audio sync
+CHUNK_SEC = 30        # 30 second chunks taaki aawaz video ke saath exact sync rahe
+MAX_ATEMPO = 1.35     # Audio speed-up limit
 WORK_DIR = "work_dub"
 
 VOICE_MAP = {
@@ -116,19 +116,31 @@ def call_gemini_rest(parts, timeout=180):
                         return ""
                     return resp_parts[0].get("text", "")
                 elif r.status_code == 503:
-                    last_err = f"{model} HTTP 503: {r.text[:300]}"
+                    last_err = f"{model} HTTP 503"
                     print(f"[Gemini Warning] {last_err} (retrying...)")
                     time.sleep(3)
                 else:
-                    last_err = f"{model} HTTP {r.status_code}: {r.text[:500]}"
+                    last_err = f"{model} HTTP {r.status_code}"
                     print(f"[Gemini Warning] {last_err}")
                     break
             except Exception as e:
                 last_err = f"{model} Exception: {e}"
                 print(f"[Gemini Warning] {last_err}")
                 time.sleep(2)
-    print(f"[Gemini Warning] All models failed ({last_err}). Returning empty string so bot continues.")
+    print(f"[Gemini Warning] All models failed ({last_err}). Skipping chunk.")
     return ""
+
+
+def dedupe_lines(lines):
+    cleaned = []
+    seen = set()
+    for ln in lines:
+        norm = re.sub(r"\s+", " ", ln.lower()).strip()
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(ln.strip())
+    return cleaned
 
 
 def translate_chunk_with_gemini(wav_path, chunk_duration):
@@ -140,11 +152,12 @@ def translate_chunk_with_gemini(wav_path, chunk_duration):
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     prompt = f"""
 Listen carefully to this {chunk_duration:.1f}-second audio clip from a donghua/story video.
-Translate and adapt ALL spoken dialogue and narration into natural, engaging {lang_name} voiceover script.
+Translate ONLY the spoken dialogue into natural {lang_name} so it matches the speaker's exact timing inside {chunk_duration:.1f} seconds.
 Rules:
-- Keep timing proportional so it fits naturally within {chunk_duration:.1f} seconds when spoken at normal pace.
+- Keep it concise so it finishes cleanly within {chunk_duration:.1f} seconds.
+- Do NOT repeat any sentence or phrase.
 - Return ONLY the clean spoken script lines with no timestamps, no speaker labels, no markdown, no notes.
-- If there is only music/silence and no speech, return an empty string.
+- If there is only music, silence, or sound effects with NO speech, return an empty string.
 """
     parts = [
         {"text": prompt},
@@ -155,16 +168,16 @@ Rules:
             }
         }
     ]
-    text = call_gemini_rest(parts, timeout=240).strip()
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    return lines
+    text = call_gemini_rest(parts, timeout=180).strip()
+    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return dedupe_lines(raw_lines)
 
 
 def generate_metadata_with_gemini(part_num, total_parts, sample_script):
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     part_label = f"Part {part_num}/{total_parts}" if total_parts > 1 else "Full Story"
     prompt = f"""
-You are a viral YouTube packaging expert for cultivation donghua & story videos.
+You are a viral YouTube packaging expert for 3D cultivation donghua recap channels (like HUNG Supreme Evolution).
 Based on this excerpt of the dubbed {lang_name} script ({part_label}):
 ---
 {sample_script[:2500]}
@@ -174,7 +187,8 @@ Return STRICT JSON only (no markdown fences) with these exact keys:
   "title": "Catchy viral YouTube title under 95 characters including {part_label if total_parts > 1 else ''}",
   "description": "Engaging SEO description (3-4 short paragraphs) with relevant hashtags at bottom",
   "tags": ["tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "tag7", "tag8"],
-  "hook": "2-4 WORD PUNCHY THUMBNAIL HOOK IN ALL CAPS"
+  "hook": "2-4 WORD PUNCHY THUMBNAIL HOOK IN ALL CAPS (e.g. 10X POWER, DRAGON ASCENT, SSS-RANK)",
+  "thumb_prompt": "Ultra detailed 3D Chinese Donghua CGI YouTube thumbnail background matching this exact story. Main hero on the RIGHT side facing slightly left, glowing golden/fire/purple qi aura, dramatic dragon or spiritual beasts or floating talismans behind him, dark smoky space on the LEFT side for big text overlay, Unreal Engine 5 render, sharp face, cinematic lighting, 16:9 widescreen, no text, no letters, no watermark"
 }}
 """
     try:
@@ -182,48 +196,95 @@ Return STRICT JSON only (no markdown fences) with these exact keys:
         if not raw:
             raise ValueError("Empty metadata response")
         raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
-        data = json.loads(raw)
-        return data
+        return json.loads(raw)
     except Exception as e:
         print(f"[Metadata Warning] Using fallback metadata: {e}")
         return {
             "title": f"Epic Cultivation Story Dubbed ({part_label})" if total_parts > 1 else "Epic Cultivation Story Full Dubbed",
             "description": "Full dubbed cultivation donghua story. Subscribe for more epic parts!\n#donghua #cultivation #anime",
             "tags": ["donghua", "cultivation", "story", "explained", "dubbed"],
-            "hook": "GOD TIER POWER"
+            "hook": "10X POWER",
+            "thumb_prompt": "Ultra detailed 3D Chinese Donghua CGI male cultivator hero on the right side with glowing golden dragon aura and floating talismans, dark fiery atmosphere on the left side for text, Unreal Engine 5 render, 8k cinematic lighting, no text, no watermark"
         }
 
 
-def make_thumbnail(video_path, hook_text, out_jpg):
-    frame_jpg = out_jpg + ".frame.jpg"
-    dur = get_duration(video_path)
-    seek_t = min(max(dur * 0.2, 5.0), max(dur - 5.0, 0.0))
-    run_cmd([
-        "ffmpeg", "-y", "-ss", str(seek_t), "-i", video_path,
-        "-frames:v", "1", "-q:v", "2", frame_jpg
-    ])
-    img = Image.open(frame_jpg).convert("RGB").resize((1280, 720))
+def generate_ai_thumbnail_bg(prompt, out_path):
+    if not (CF_ACCOUNT_ID and CF_API_TOKEN and prompt):
+        return False
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    headers = {
+        "Authorization": f"Bearer {CF_API_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    payload = {"prompt": prompt, "steps": 6}
+    for attempt in range(3):
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=90)
+            if r.status_code == 200:
+                img_b64 = r.json().get("result", {}).get("image")
+                if img_b64:
+                    with open(out_path, "wb") as f:
+                        f.write(base64.b64decode(img_b64))
+                    print("AI Donghua thumbnail background generated successfully!")
+                    return True
+            print(f"[Thumb AI Warning] Cloudflare ({r.status_code}), attempt {attempt+1}/3")
+            time.sleep(5)
+        except Exception as e:
+            print(f"[Thumb AI Warning] {e}")
+            time.sleep(5)
+    return False
+
+
+def make_thumbnail(video_path, hook_text, thumb_prompt, out_jpg):
+    bg_path = out_jpg + ".bg.png"
+    used_ai = generate_ai_thumbnail_bg(thumb_prompt, bg_path)
+
+    if used_ai and os.path.exists(bg_path):
+        img = Image.open(bg_path).convert("RGB").resize((1280, 720))
+    else:
+        print("[Thumb Warning] Using video frame fallback.")
+        frame_jpg = out_jpg + ".frame.jpg"
+        dur = get_duration(video_path)
+        seek_t = min(max(dur * 0.2, 5.0), max(dur - 5.0, 0.0))
+        run_cmd([
+            "ffmpeg", "-y", "-ss", str(seek_t), "-i", video_path,
+            "-frames:v", "1", "-q:v", "2", frame_jpg
+        ])
+        img = Image.open(frame_jpg).convert("RGB").resize((1280, 720))
+        if os.path.exists(frame_jpg):
+            os.remove(frame_jpg)
 
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
-    odraw.rectangle([(0, 500), (1280, 720)], fill=(0, 0, 0, 145))
+    for x in range(0, 620):
+        alpha = int(170 * (1 - x / 620.0))
+        odraw.line([(x, 0), (x, 720)], fill=(0, 0, 0, alpha))
     img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
     draw = ImageDraw.Draw(img)
 
     font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    font = ImageFont.truetype(font_path, 92) if os.path.exists(font_path) else ImageFont.load_default()
+    words = (hook_text or "10X POWER").upper().strip().split()
+    if len(words) >= 3:
+        lines = [" ".join(words[:len(words)//2]), " ".join(words[len(words)//2:])]
+    elif len(words) == 2:
+        lines = [words[0], words[1]]
+    else:
+        lines = [words[0]] if words else ["10X POWER"]
 
-    hook_text = (hook_text or "EPIC STORY").upper()[:24]
-    bbox = draw.textbbox((0, 0), hook_text, font=font)
-    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    x = (1280 - tw) // 2
-    y = 560
+    font_size = 115 if len(lines) == 2 else 125
+    font = ImageFont.truetype(font_path, font_size) if os.path.exists(font_path) else ImageFont.load_default()
 
-    draw.text((x + 4, y + 4), hook_text, font=font, fill=(0, 0, 0))
-    draw.text((x, y), hook_text, font=font, fill=(255, 230, 0))
-    img.save(out_jpg, "JPEG", quality=92)
-    if os.path.exists(frame_jpg):
-        os.remove(frame_jpg)
+    start_y = 200 if len(lines) == 2 else 280
+    colors = [(255, 230, 0), (255, 255, 255)]
+    for idx, ln in enumerate(lines):
+        y = start_y + idx * (font_size + 18)
+        x = 55
+        draw.text((x + 6, y + 6), ln, font=font, fill=(0, 0, 0), stroke_width=8, stroke_fill=(0, 0, 0))
+        draw.text((x, y), ln, font=font, fill=colors[idx % 2], stroke_width=6, stroke_fill=(0, 0, 0))
+
+    img.save(out_jpg, "JPEG", quality=94)
+    if os.path.exists(bg_path):
+        os.remove(bg_path)
 
 
 def clean_tts_text(text):
@@ -233,8 +294,7 @@ def clean_tts_text(text):
         cleaned = re.sub(r"[^a-zA-Z0-9.,!?'\"\-\s]", " ", text)
     else:
         cleaned = re.sub(r"[^\u0900-\u097Fa-zA-Z0-9.,!?'\"\-\s]", " ", text)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 async def tts_one(text, out_mp3):
@@ -263,6 +323,108 @@ def make_silence(target_dur, out_wav):
     run_cmd([
         "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
         "-t", f"{max(target_dur, 0.1):.3f}", out_wav
+    ])
+
+
+def create_card_clip(title_text, sub_text, voice_text, width, height, out_mp4):
+    """Intro (AI Warning + Like/Subscribe) aur Outro (Next Part Tomorrow) card banata hai."""
+    card_img = out_mp4 + ".png"
+    voice_mp3 = out_mp4 + ".mp3"
+    img = Image.new("RGB", (width, height), (12, 12, 18))
+    draw = ImageDraw.Draw(img)
+
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    f_big = ImageFont.truetype(font_path, max(36, int(height * 0.08))) if os.path.exists(font_path) else ImageFont.load_default()
+    f_sub = ImageFont.truetype(font_path, max(24, int(height * 0.048))) if os.path.exists(font_path) else ImageFont.load_default()
+
+    # Title centered
+    bbox1 = draw.textbbox((0, 0), title_text, font=f_big)
+    tw1, th1 = bbox1[2] - bbox1[0], bbox1[3] - bbox1[1]
+    draw.text(((width - tw1) // 2, int(height * 0.34)), title_text, font=f_big, fill=(255, 220, 0))
+
+    # Subtitle lines centered
+    y = int(height * 0.50)
+    for ln in sub_text.splitlines():
+        bbox2 = draw.textbbox((0, 0), ln, font=f_sub)
+        tw2, th2 = bbox2[2] - bbox2[0], bbox2[3] - bbox2[1]
+        draw.text(((width - tw2) // 2, y), ln, font=f_sub, fill=(255, 255, 255))
+        y += th2 + 16
+
+    img.save(card_img, "PNG")
+
+    ok = asyncio.run(tts_one(voice_text, voice_mp3))
+    if ok and os.path.exists(voice_mp3):
+        dur = max(3.5, get_duration(voice_mp3) + 0.5)
+        run_cmd([
+            "ffmpeg", "-y",
+            "-loop", "1", "-t", f"{dur:.3f}", "-i", card_img,
+            "-i", voice_mp3,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+            "-shortest", out_mp4
+        ])
+    else:
+        run_cmd([
+            "ffmpeg", "-y",
+            "-loop", "1", "-t", "3.5", "-i", card_img,
+            "-f", "lavfi", "-t", "3.5", "-i", "anullsrc=r=44100:cl=stereo",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-shortest", out_mp4
+        ])
+
+    for f in (card_img, voice_mp3):
+        if os.path.exists(f):
+            os.remove(f)
+
+
+def get_video_resolution(video_path):
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", video_path
+    ]
+    out = run_cmd(cmd).strip()
+    w, h = out.split("x")
+    return int(w), int(h)
+
+
+def attach_intro_outro(main_mp4, part_num, total_parts, work_dir, out_final_mp4):
+    w, h = get_video_resolution(main_mp4)
+    intro_mp4 = os.path.join(work_dir, f"intro_{part_num}.mp4")
+    outro_mp4 = os.path.join(work_dir, f"outro_{part_num}.mp4")
+
+    # Intro card: AI Warning + English Dub + Like & Subscribe
+    intro_title = "AI DUBBED DISCLAIMER"
+    intro_sub = "This video is AI-dubbed in English.\nLike & Subscribe for more episodes!"
+    intro_voice = "This video is AI dubbed in English. If you enjoy the story, please like and subscribe to the channel."
+    create_card_clip(intro_title, intro_sub, intro_voice, w, h, intro_mp4)
+
+    # Outro card: Next Part Coming Tomorrow
+    if part_num < total_parts:
+        outro_title = f"PART {part_num + 1} COMING TOMORROW!"
+        outro_sub = "Subscribe & turn on notifications\nso you don't miss the next part!"
+        outro_voice = f"Part {part_num + 1} is coming tomorrow. Subscribe and turn on the bell icon so you do not miss it."
+    else:
+        outro_title = "THANK YOU FOR WATCHING!"
+        outro_sub = "Like & Subscribe for more\nepic cultivation stories!"
+        outro_voice = "Thank you for watching. Please like and subscribe for more epic stories."
+    create_card_clip(outro_title, outro_sub, outro_voice, w, h, outro_mp4)
+
+    # Re-encode join safely (same audio/video format)
+    run_cmd([
+        "ffmpeg", "-y",
+        "-i", intro_mp4,
+        "-i", main_mp4,
+        "-i", outro_mp4,
+        "-filter_complex",
+        "[0:v]setsar=1[v0];[1:v]setsar=1[v1];[2:v]setsar=1[v2];"
+        "[0:a]aresample=44100,aformat=channel_layouts=stereo[a0];"
+        "[1:a]aresample=44100,aformat=channel_layouts=stereo[a1];"
+        "[2:a]aresample=44100,aformat=channel_layouts=stereo[a2];"
+        "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[outv][outa]",
+        "-map", "[outv]", "-map", "[outa]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k",
+        out_final_mp4
     ])
 
 
@@ -365,7 +527,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     os.makedirs(part_dir, exist_ok=True)
     total_dur = get_duration(part_mp4)
     num_chunks = math.ceil(total_dur / CHUNK_SEC)
-    print(f"=== START PART {part_num}/{total_parts} ({total_dur/60:.1f} min, {num_chunks} chunks) ===")
+    print(f"=== START PART {part_num}/{total_parts} ({total_dur/60:.1f} min, {num_chunks} chunks of {CHUNK_SEC}s) ===")
 
     chunk_wavs = []
     sample_scripts = []
@@ -408,7 +570,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
         "-c", "copy", merged_audio
     ])
 
-    final_mp4 = os.path.join(part_dir, f"final_part_{part_num}.mp4")
+    main_dub_mp4 = os.path.join(part_dir, f"main_part_{part_num}.mp4")
     run_cmd([
         "ffmpeg", "-y",
         "-i", part_mp4,
@@ -416,12 +578,16 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
         "-map", "0:v:0", "-map", "1:a:0",
         "-c:v", "copy",
         "-c:a", "aac", "-b:a", "192k",
-        "-shortest", final_mp4
+        "-shortest", main_dub_mp4
     ])
+
+    final_mp4 = os.path.join(part_dir, f"final_part_{part_num}.mp4")
+    print(f"Adding Intro (AI Disclaimer + Like/Sub) & Outro (Part {part_num + 1} Tomorrow)...")
+    attach_intro_outro(main_dub_mp4, part_num, total_parts, part_dir, final_mp4)
 
     meta = generate_metadata_with_gemini(part_num, total_parts, " ".join(sample_scripts))
     thumb_jpg = os.path.join(part_dir, f"thumb_{part_num}.jpg")
-    make_thumbnail(final_mp4, meta.get("hook", "EPIC STORY"), thumb_jpg)
+    make_thumbnail(main_dub_mp4, meta.get("hook", "10X POWER"), meta.get("thumb_prompt", ""), thumb_jpg)
     upload_to_youtube(youtube, final_mp4, thumb_jpg, meta)
 
 
