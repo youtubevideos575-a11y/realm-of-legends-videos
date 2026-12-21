@@ -182,10 +182,6 @@ def make_thumbnail(video_path, hook_text, out_jpg):
         "-frames:v", "1", "-q:v", "2", frame_jpg
     ])
     img = Image.open(frame_jpg).convert("RGB").resize((1280, 720))
-    draw = ImageDraw.Draw(img)
-
-    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    font = ImageFont.truetype(font_path, 92) if os.path.exists(font_path) else ImageFont.load_default()
 
     # Subtle bottom gradient bar for readability
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
@@ -193,6 +189,9 @@ def make_thumbnail(video_path, hook_text, out_jpg):
     odraw.rectangle([(0, 500), (1280, 720)], fill=(0, 0, 0, 145))
     img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
     draw = ImageDraw.Draw(img)
+
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    font = ImageFont.truetype(font_path, 92) if os.path.exists(font_path) else ImageFont.load_default()
 
     hook_text = (hook_text or "EPIC STORY").upper()[:24]
     bbox = draw.textbbox((0, 0), hook_text, font=font)
@@ -207,29 +206,65 @@ def make_thumbnail(video_path, hook_text, out_jpg):
         os.remove(frame_jpg)
 
 
+def clean_tts_text(text):
+    if not text:
+        return ""
+    if TARGET_LANG == "en":
+        cleaned = re.sub(r"[^a-zA-Z0-9.,!?'\"\-\s]", " ", text)
+    else:
+        # Hindi (Devanagari) + English + numbers + punctuation allow karein
+        cleaned = re.sub(r"[^\u0900-\u097Fa-zA-Z0-9.,!?'\"\-\s]", " ", text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 async def tts_one(text, out_mp3):
-    communicate = edge_tts.Communicate(text, VOICE)
-    await communicate.save(out_mp3)
+    clean = clean_tts_text(text)
+    if not clean or len(clean) < 2:
+        return False
+
+    for attempt in range(3):
+        try:
+            communicate = edge_tts.Communicate(clean, VOICE)
+            await communicate.save(out_mp3)
+            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 500:
+                return True
+        except Exception as e:
+            print(f"[TTS Warning] attempt {attempt+1}/3 failed: {e}")
+            if os.path.exists(out_mp3):
+                try:
+                    os.remove(out_mp3)
+                except OSError:
+                    pass
+            await asyncio.sleep(2 * (attempt + 1))
+    return False
+
+
+def make_silence(target_dur, out_wav):
+    run_cmd([
+        "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+        "-t", f"{target_dur:.3f}", out_wav
+    ])
 
 
 def synthesize_chunk_audio(lines, target_dur, out_wav):
     full_text = " ".join(lines).strip()
     if not full_text:
-        run_cmd([
-            "ffmpeg", "-y", "-f", "lavfi", "-i", f"anullsrc=r=24000:cl=mono",
-            "-t", f"{target_dur:.3f}", out_wav
-        ])
+        make_silence(target_dur, out_wav)
         return
 
     raw_mp3 = out_wav + ".raw.mp3"
-    asyncio.run(tts_one(full_text, raw_mp3))
-    tts_dur = get_duration(raw_mp3)
+    ok = asyncio.run(tts_one(full_text, raw_mp3))
+    if not ok or not os.path.exists(raw_mp3):
+        print(f"[TTS Warning] Skipping chunk audio (using silence for {target_dur:.1f}s).")
+        make_silence(target_dur, out_wav)
+        return
 
+    tts_dur = get_duration(raw_mp3)
     if tts_dur <= 0.1:
-        run_cmd([
-            "ffmpeg", "-y", "-f", "lavfi", "-i", f"anullsrc=r=24000:cl=mono",
-            "-t", f"{target_dur:.3f}", out_wav
-        ])
+        make_silence(target_dur, out_wav)
+        if os.path.exists(raw_mp3):
+            os.remove(raw_mp3)
         return
 
     ratio = tts_dur / max(target_dur, 0.1)
