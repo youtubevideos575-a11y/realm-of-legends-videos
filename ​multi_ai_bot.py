@@ -31,7 +31,12 @@ DONGHUA_STYLE_SUFFIX = (
 
 def call_gemini(prompt):
     client = genai.Client(api_key=GEMINI_API_KEY)
-    for model_name in ["gemini-2.5-pro", "gemini-2.5-flash"]:
+    models = [
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+    ]
+    for model_name in models:
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -40,6 +45,7 @@ def call_gemini(prompt):
             text = response.text.strip()
             if text.startswith("```"):
                 text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+            print(f"   Story generated using: {model_name}")
             return json.loads(text)
         except Exception as e:
             print(f"   {model_name} failed, trying next... ({e})")
@@ -231,3 +237,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
