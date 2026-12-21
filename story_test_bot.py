@@ -29,8 +29,8 @@ TARGET_LANG = os.environ.get("LANGUAGE", "en").strip().lower()
 START_PART = int(os.environ.get("START_PART", "1"))
 
 PART_SEC = 3600       # 1 hour per part
-CHUNK_SEC = 30        # 30 second chunks taaki aawaz video ke saath exact sync rahe
-MAX_ATEMPO = 1.35     # Audio speed-up limit
+CHUNK_SEC = 30        # 30 second chunks for timestamp extraction
+MAX_ATEMPO = 1.45     # Speed-up limit so line finishes inside start..end window
 WORK_DIR = "work_dub"
 
 VOICE_MAP = {
@@ -131,19 +131,36 @@ def call_gemini_rest(parts, timeout=180):
     return ""
 
 
-def dedupe_lines(lines):
+def clean_segments(segments, chunk_duration):
+    """Duplicate, out-of-range, aur loop wale segments ko saaf karta hai."""
     cleaned = []
-    seen = set()
-    for ln in lines:
-        norm = re.sub(r"\s+", " ", ln.lower()).strip()
-        if not norm or norm in seen:
+    seen_texts = set()
+    for seg in segments:
+        if not isinstance(seg, dict):
             continue
-        seen.add(norm)
-        cleaned.append(ln.strip())
+        text = str(seg.get("text", "")).strip()
+        if not text:
+            continue
+        norm = re.sub(r"\s+", " ", text.lower()).strip()
+        if norm in seen_texts:
+            continue
+        try:
+            start = float(seg.get("start", 0.0))
+            end = float(seg.get("end", start + 2.0))
+        except (TypeError, ValueError):
+            continue
+
+        start = max(0.0, min(start, chunk_duration - 0.2))
+        end = max(start + 0.4, min(end, chunk_duration))
+        seen_texts.add(norm)
+        cleaned.append({"start": start, "end": end, "text": text})
+
+    cleaned.sort(key=lambda x: x["start"])
     return cleaned
 
 
-def translate_chunk_with_gemini(wav_path, chunk_duration):
+def translate_chunk_with_timestamps(wav_path, chunk_duration):
+    """Gemini se EXACT start & end second ke saath har dialogue JSON mein lata hai."""
     if chunk_duration < 1.0:
         return []
     with open(wav_path, "rb") as f:
@@ -151,13 +168,21 @@ def translate_chunk_with_gemini(wav_path, chunk_duration):
 
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     prompt = f"""
-Listen carefully to this {chunk_duration:.1f}-second audio clip from a donghua/story video.
-Translate ONLY the spoken dialogue into natural {lang_name} so it matches the speaker's exact timing inside {chunk_duration:.1f} seconds.
-Rules:
-- Keep it concise so it finishes cleanly within {chunk_duration:.1f} seconds.
+Listen carefully to this {chunk_duration:.1f}-second audio clip from a 3D donghua video.
+Translate ONLY the spoken dialogue into concise, natural {lang_name} WITH EXACT TIMESTAMPS so each line plays at the exact second the speaker talks.
+
+Return STRICT JSON array ONLY (no markdown fences, no notes):
+[
+  {{"start": 1.2, "end": 4.5, "text": "Short spoken line matching that exact moment"}},
+  {{"start": 8.0, "end": 11.2, "text": "Next spoken line"}}
+]
+
+RULES:
+- "start" and "end" are seconds relative to this clip (0.0 to {chunk_duration:.1f}).
+- Keep each translated line SHORT so it finishes naturally between "start" and "end".
+- Do NOT fill silences, music, or pauses. If nobody speaks during 5.0-9.0s, leave that gap empty!
 - Do NOT repeat any sentence or phrase.
-- Return ONLY the clean spoken script lines with no timestamps, no speaker labels, no markdown, no notes.
-- If there is only music, silence, or sound effects with NO speech, return an empty string.
+- If there is NO speech at all (only music/SFX/silence), return [].
 """
     parts = [
         {"text": prompt},
@@ -168,9 +193,26 @@ Rules:
             }
         }
     ]
-    text = call_gemini_rest(parts, timeout=180).strip()
-    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    return dedupe_lines(raw_lines)
+    raw = call_gemini_rest(parts, timeout=180).strip()
+    if not raw:
+        return []
+    raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return clean_segments(data, chunk_duration)
+    except Exception:
+        # Agar JSON parse fail ho to brackets ke andar se nikalne ki koshish
+        m = re.search(r"\[.*\]", raw, flags=re.DOTALL)
+        if m:
+            try:
+                data = json.loads(m.group(0))
+                if isinstance(data, list):
+                    return clean_segments(data, chunk_duration)
+            except Exception:
+                pass
+    print("[Timestamp Warning] JSON parse failed, skipping chunk.")
+    return []
 
 
 def generate_metadata_with_gemini(part_num, total_parts, sample_script):
@@ -326,8 +368,78 @@ def make_silence(target_dur, out_wav):
     ])
 
 
+def synthesize_timestamped_chunk(segments, target_dur, out_wav, temp_dir, chunk_idx):
+    """Har dialogue ko theek uske start second par adelay se place karta hai."""
+    if not segments or target_dur < 1.0:
+        make_silence(target_dur, out_wav)
+        return
+
+    seg_files = []
+    for j, seg in enumerate(segments):
+        raw_mp3 = os.path.join(temp_dir, f"c{chunk_idx}_s{j}.mp3")
+        fitted_wav = os.path.join(temp_dir, f"c{chunk_idx}_s{j}.wav")
+        ok = asyncio.run(tts_one(seg["text"], raw_mp3))
+        if not ok or not os.path.exists(raw_mp3):
+            continue
+
+        tts_dur = get_duration(raw_mp3)
+        if tts_dur <= 0.1:
+            os.remove(raw_mp3)
+            continue
+
+        slot_dur = max(0.5, seg["end"] - seg["start"])
+        ratio = tts_dur / slot_dur
+        if ratio > 1.0:
+            atempo = min(ratio, MAX_ATEMPO)
+            af = f"atempo={atempo:.4f}"
+        else:
+            af = "anull"
+
+        run_cmd([
+            "ffmpeg", "-y", "-i", raw_mp3,
+            "-af", af,
+            "-ar", "24000", "-ac", "1",
+            fitted_wav
+        ])
+        os.remove(raw_mp3)
+        delay_ms = int(seg["start"] * 1000)
+        seg_files.append((fitted_wav, delay_ms))
+
+    if not seg_files:
+        make_silence(target_dur, out_wav)
+        return
+
+    # Base silence track + har dialogue ko exact delay_ms par mix karna
+    inputs = ["-f", "lavfi", "-t", f"{target_dur:.3f}", "-i", "anullsrc=r=24000:cl=mono"]
+    filter_parts = []
+    mix_labels = ["[0:a]"]
+
+    for idx, (f_path, d_ms) in enumerate(seg_files, start=1):
+        inputs.extend(["-i", f_path])
+        filter_parts.append(f"[{idx}:a]adelay={d_ms}|{d_ms}[a{idx}]")
+        mix_labels.append(f"[a{idx}]")
+
+    n_inputs = len(mix_labels)
+    filter_parts.append(
+        f"{''.join(mix_labels)}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0[outa]"
+    )
+    filter_complex = ";".join(filter_parts)
+
+    run_cmd([
+        "ffmpeg", "-y", *inputs,
+        "-filter_complex", filter_complex,
+        "-map", "[outa]",
+        "-t", f"{target_dur:.3f}",
+        "-ar", "24000", "-ac", "1",
+        out_wav
+    ])
+
+    for f_path, _ in seg_files:
+        if os.path.exists(f_path):
+            os.remove(f_path)
+
+
 def create_card_clip(title_text, sub_text, voice_text, width, height, out_mp4):
-    """Intro (AI Warning + Like/Subscribe) aur Outro (Next Part Tomorrow) card banata hai."""
     card_img = out_mp4 + ".png"
     voice_mp3 = out_mp4 + ".mp3"
     img = Image.new("RGB", (width, height), (12, 12, 18))
@@ -337,12 +449,10 @@ def create_card_clip(title_text, sub_text, voice_text, width, height, out_mp4):
     f_big = ImageFont.truetype(font_path, max(36, int(height * 0.08))) if os.path.exists(font_path) else ImageFont.load_default()
     f_sub = ImageFont.truetype(font_path, max(24, int(height * 0.048))) if os.path.exists(font_path) else ImageFont.load_default()
 
-    # Title centered
     bbox1 = draw.textbbox((0, 0), title_text, font=f_big)
-    tw1, th1 = bbox1[2] - bbox1[0], bbox1[3] - bbox1[1]
+    tw1 = bbox1[2] - bbox1[0]
     draw.text(((width - tw1) // 2, int(height * 0.34)), title_text, font=f_big, fill=(255, 220, 0))
 
-    # Subtitle lines centered
     y = int(height * 0.50)
     for ln in sub_text.splitlines():
         bbox2 = draw.textbbox((0, 0), ln, font=f_sub)
@@ -392,13 +502,11 @@ def attach_intro_outro(main_mp4, part_num, total_parts, work_dir, out_final_mp4)
     intro_mp4 = os.path.join(work_dir, f"intro_{part_num}.mp4")
     outro_mp4 = os.path.join(work_dir, f"outro_{part_num}.mp4")
 
-    # Intro card: AI Warning + English Dub + Like & Subscribe
     intro_title = "AI DUBBED DISCLAIMER"
     intro_sub = "This video is AI-dubbed in English.\nLike & Subscribe for more episodes!"
     intro_voice = "This video is AI dubbed in English. If you enjoy the story, please like and subscribe to the channel."
     create_card_clip(intro_title, intro_sub, intro_voice, w, h, intro_mp4)
 
-    # Outro card: Next Part Coming Tomorrow
     if part_num < total_parts:
         outro_title = f"PART {part_num + 1} COMING TOMORROW!"
         outro_sub = "Subscribe & turn on notifications\nso you don't miss the next part!"
@@ -409,7 +517,6 @@ def attach_intro_outro(main_mp4, part_num, total_parts, work_dir, out_final_mp4)
         outro_voice = "Thank you for watching. Please like and subscribe for more epic stories."
     create_card_clip(outro_title, outro_sub, outro_voice, w, h, outro_mp4)
 
-    # Re-encode join safely (same audio/video format)
     run_cmd([
         "ffmpeg", "-y",
         "-i", intro_mp4,
@@ -426,43 +533,6 @@ def attach_intro_outro(main_mp4, part_num, total_parts, work_dir, out_final_mp4)
         "-c:a", "aac", "-b:a", "192k",
         out_final_mp4
     ])
-
-
-def synthesize_chunk_audio(lines, target_dur, out_wav):
-    full_text = " ".join(lines).strip()
-    if not full_text or target_dur < 1.0:
-        make_silence(target_dur, out_wav)
-        return
-
-    raw_mp3 = out_wav + ".raw.mp3"
-    ok = asyncio.run(tts_one(full_text, raw_mp3))
-    if not ok or not os.path.exists(raw_mp3):
-        print(f"[TTS Warning] Skipping chunk audio (using silence for {target_dur:.1f}s).")
-        make_silence(target_dur, out_wav)
-        return
-
-    tts_dur = get_duration(raw_mp3)
-    if tts_dur <= 0.1:
-        make_silence(target_dur, out_wav)
-        if os.path.exists(raw_mp3):
-            os.remove(raw_mp3)
-        return
-
-    ratio = tts_dur / max(target_dur, 0.1)
-    if ratio > 1.0:
-        atempo = min(ratio, MAX_ATEMPO)
-        af = f"atempo={atempo:.4f},aresample=async=1,apad=whole_dur={target_dur:.3f}"
-    else:
-        af = f"aresample=async=1,apad=whole_dur={target_dur:.3f}"
-
-    run_cmd([
-        "ffmpeg", "-y", "-i", raw_mp3,
-        "-af", af,
-        "-t", f"{target_dur:.3f}",
-        "-ar", "24000", "-ac", "1", out_wav
-    ])
-    if os.path.exists(raw_mp3):
-        os.remove(raw_mp3)
 
 
 def get_youtube_client():
@@ -524,10 +594,11 @@ def upload_to_youtube(youtube, video_path, thumb_path, meta):
 
 def process_one_part(part_mp4, part_num, total_parts, youtube):
     part_dir = os.path.join(WORK_DIR, f"part_{part_num}")
-    os.makedirs(part_dir, exist_ok=True)
+    temp_dir = os.path.join(part_dir, "tmp_segs")
+    os.makedirs(temp_dir, exist_ok=True)
     total_dur = get_duration(part_mp4)
     num_chunks = math.ceil(total_dur / CHUNK_SEC)
-    print(f"=== START PART {part_num}/{total_parts} ({total_dur/60:.1f} min, {num_chunks} chunks of {CHUNK_SEC}s) ===")
+    print(f"=== START PART {part_num}/{total_parts} ({total_dur/60:.1f} min, {num_chunks} chunks of {CHUNK_SEC}s TIMESTAMP SYNC) ===")
 
     chunk_wavs = []
     sample_scripts = []
@@ -549,11 +620,11 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
             "-i", part_mp4, "-vn", "-ac", "1", "-ar", "16000", orig_wav
         ])
 
-        lines = translate_chunk_with_gemini(orig_wav, c_dur)
-        if lines and len(" ".join(sample_scripts)) < 2500:
-            sample_scripts.extend(lines)
+        segments = translate_chunk_with_timestamps(orig_wav, c_dur)
+        if segments and len(" ".join(sample_scripts)) < 2500:
+            sample_scripts.extend([s["text"] for s in segments])
 
-        synthesize_chunk_audio(lines, c_dur, dub_wav)
+        synthesize_timestamped_chunk(segments, c_dur, dub_wav, temp_dir, i)
         chunk_wavs.append(dub_wav)
 
         if os.path.exists(orig_wav):
