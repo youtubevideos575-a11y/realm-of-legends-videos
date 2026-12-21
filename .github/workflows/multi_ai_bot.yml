@@ -28,4 +28,5 @@ jobs:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
-        run: python multi_ai_bot.py
+        run: python "$(ls *multi_ai_bot.py | head -n 1)"
+
