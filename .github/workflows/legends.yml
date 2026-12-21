@@ -15,6 +15,11 @@ on:
         options:
           - en
           - hi
+      start_part:
+        description: "Kaun sa part chalana hai (1, 2, 3...)"
+        required: false
+        default: "1"
+        type: string
 
 jobs:
   dub_and_upload:
@@ -48,6 +53,7 @@ jobs:
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
           INPUT: ${{ github.event.inputs.input }}
           LANGUAGE: ${{ github.event.inputs.language }}
+          START_PART: ${{ github.event.inputs.start_part }}
         run: |
           python story_test_bot.py
 
