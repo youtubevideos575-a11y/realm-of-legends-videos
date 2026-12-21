@@ -98,23 +98,38 @@ def call_gemini_rest(parts, timeout=180):
     for model in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
         payload = {"contents": [{"parts": parts}]}
-        try:
-            r = requests.post(url, json=payload, timeout=timeout)
-            if r.status_code == 200:
-                data = r.json()
-                candidates = data.get("candidates", [])
-                if candidates:
-                    return candidates[0]["content"]["parts"][0]["text"]
-            else:
-                last_err = f"{model} HTTP {r.status_code}: {r.text[:500]}"
+        for attempt in range(2):
+            try:
+                r = requests.post(url, json=payload, timeout=timeout)
+                if r.status_code == 200:
+                    data = r.json()
+                    candidates = data.get("candidates", [])
+                    if not candidates:
+                        return ""
+                    content = candidates[0].get("content", {})
+                    resp_parts = content.get("parts", [])
+                    if not resp_parts:
+                        return ""
+                    return resp_parts[0].get("text", "")
+                elif r.status_code == 503:
+                    last_err = f"{model} HTTP 503: {r.text[:300]}"
+                    print(f"[Gemini Warning] {last_err} (retrying...)")
+                    time.sleep(3)
+                else:
+                    last_err = f"{model} HTTP {r.status_code}: {r.text[:500]}"
+                    print(f"[Gemini Warning] {last_err}")
+                    break
+            except Exception as e:
+                last_err = f"{model} Exception: {e}"
                 print(f"[Gemini Warning] {last_err}")
-        except Exception as e:
-            last_err = f"{model} Exception: {e}"
-            print(f"[Gemini Warning] {last_err}")
-    raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
+                time.sleep(2)
+    print(f"[Gemini Warning] All models failed ({last_err}). Returning empty string so bot continues.")
+    return ""
 
 
 def translate_chunk_with_gemini(wav_path, chunk_duration):
+    if chunk_duration < 1.0:
+        return []
     with open(wav_path, "rb") as f:
         audio_b64 = base64.b64encode(f.read()).decode("utf-8")
 
@@ -160,6 +175,8 @@ Return STRICT JSON only (no markdown fences) with these exact keys:
 """
     try:
         raw = call_gemini_rest([{"text": prompt}], timeout=90).strip()
+        if not raw:
+            raise ValueError("Empty metadata response")
         raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
         data = json.loads(raw)
         return data
@@ -183,7 +200,6 @@ def make_thumbnail(video_path, hook_text, out_jpg):
     ])
     img = Image.open(frame_jpg).convert("RGB").resize((1280, 720))
 
-    # Subtle bottom gradient bar for readability
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
     odraw.rectangle([(0, 500), (1280, 720)], fill=(0, 0, 0, 145))
@@ -212,7 +228,6 @@ def clean_tts_text(text):
     if TARGET_LANG == "en":
         cleaned = re.sub(r"[^a-zA-Z0-9.,!?'\"\-\s]", " ", text)
     else:
-        # Hindi (Devanagari) + English + numbers + punctuation allow karein
         cleaned = re.sub(r"[^\u0900-\u097Fa-zA-Z0-9.,!?'\"\-\s]", " ", text)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
@@ -243,13 +258,13 @@ async def tts_one(text, out_mp3):
 def make_silence(target_dur, out_wav):
     run_cmd([
         "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
-        "-t", f"{target_dur:.3f}", out_wav
+        "-t", f"{max(target_dur, 0.1):.3f}", out_wav
     ])
 
 
 def synthesize_chunk_audio(lines, target_dur, out_wav):
     full_text = " ".join(lines).strip()
-    if not full_text:
+    if not full_text or target_dur < 1.0:
         make_silence(target_dur, out_wav)
         return
 
@@ -343,6 +358,10 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
         c_dur = min(CHUNK_SEC, total_dur - start_t)
         print(f"Part {part_num} | Chunk {i+1}/{num_chunks} [{int(start_t)}s - {int(start_t+c_dur)}s]")
 
+        if c_dur < 1.0:
+            print(f"Skipping tiny tail chunk ({c_dur:.2f}s).")
+            continue
+
         orig_wav = os.path.join(part_dir, f"orig_{i:03d}.wav")
         dub_wav = os.path.join(part_dir, f"dub_{i:03d}.wav")
 
@@ -373,7 +392,6 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     ])
 
     final_mp4 = os.path.join(part_dir, f"final_part_{part_num}.mp4")
-    # Original video visuals remain untouched (-c:v copy)
     run_cmd([
         "ffmpeg", "-y",
         "-i", part_mp4,
