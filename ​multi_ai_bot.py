@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import base64
 import asyncio
 import subprocess
@@ -53,16 +54,16 @@ def call_gemini(prompt):
 
 
 def generate_beat_story():
-    print("1. Gemini se Exact Beat-by-Beat story (har line ki alag photo + exact sync) bana rahe hain...")
+    print("1. Gemini se Exact Beat-by-Beat story (36-40 exact synced scenes) bana rahe hain...")
     prompt = """
-    Create an epic 10 to 12 minute 3D Chinese Donghua / cultivation story (like Battle Through the Heavens or Renegade Immortal) for a widescreen 16:9 YouTube video.
+    Create an epic 8 to 10 minute 3D Chinese Donghua / cultivation story (like Battle Through the Heavens or Renegade Immortal) for a widescreen 16:9 YouTube video.
     First define consistent visual descriptions for the main characters (e.g., "hero", "heroine", "villain") so their faces, hair, robes, and weapons stay consistent throughout the story.
 
     CRITICAL SYNC RULE:
     Break the story into EXACT visual beats. Each beat MUST have:
-    - "narration": Only 1 to 2 short spoken sentences (~20 to 30 words, ~6 to 10 seconds spoken) describing ONE single action or moment.
+    - "narration": 2 short spoken sentences (~30 to 40 words, ~12 to 15 seconds spoken) describing ONE single action or moment.
     - "subject": Who/what is the main focus of this exact line (e.g. "hero", "heroine", "villain", "fight", "landscape").
-    - "image_prompt": An EXACT visual description matching ONLY that 1-2 sentence narration line. If the line talks about the girl, show the girl. If the next line talks about the boy, show the boy. If the next line talks about a sword clash or explosion, show that exact fight.
+    - "image_prompt": An EXACT visual description matching ONLY that narration line. If the line talks about the girl, show the girl. If the next line talks about the boy, show the boy. If the next line talks about a sword clash or explosion, show that exact fight.
 
     Return ONLY valid JSON (no markdown) with this exact structure:
     {
@@ -75,35 +76,15 @@ def generate_beat_story():
       },
       "beats": [
         {
-          "narration": "1-2 short sentences (~20-30 words) describing one exact moment.",
+          "narration": "2 short sentences (~30-40 words) describing one exact moment.",
           "subject": "hero",
-          "image_prompt": "Exact visual scene matching only those 1-2 sentences."
+          "image_prompt": "Exact visual scene matching only those 2 sentences."
         }
       ]
     }
-    Create around 65 to 75 beats total so the full narration naturally reaches ~10 to 12 minutes while EVERY SINGLE LINE switches to its exact matching photo.
+    Create exactly 38 beats total so EVERY beat stays within free API limits while EVERY scene switches cleanly with the story.
     """
     return call_gemini(prompt)
-
-
-def generate_image_hf(prompt, out_path):
-    headers = {"Authorization": f"Bearer {HF_TOKEN}"}
-    payload = {"inputs": prompt}
-    for model in [
-        "black-forest-labs/FLUX.1-dev",
-        "black-forest-labs/FLUX.1-schnell",
-    ]:
-        url = f"https://router.huggingface.co/hf-inference/models/{model}"
-        try:
-            r = requests.post(url, headers=headers, json=payload, timeout=120)
-            if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
-                with open(out_path, "wb") as f:
-                    f.write(r.content)
-                return True
-            print(f"   HF {model} failed ({r.status_code})")
-        except Exception as e:
-            print(f"   HF {model} error: {e}")
-    return False
 
 
 def generate_image_cloudflare(prompt, out_path):
@@ -112,22 +93,30 @@ def generate_image_cloudflare(prompt, out_path):
         "Authorization": f"Bearer {CF_API_TOKEN}",
         "Content-Type": "application/json",
     }
-    payload = {"prompt": prompt, "steps": 8}
-    try:
-        r = requests.post(url, headers=headers, json=payload, timeout=90)
-        if r.status_code == 200:
-            img_b64 = r.json().get("result", {}).get("image")
-            if img_b64:
-                with open(out_path, "wb") as f:
-                    f.write(base64.b64decode(img_b64))
-                return True
-        print(f"   Cloudflare failed ({r.status_code})")
-    except Exception as e:
-        print(f"   Cloudflare error: {e}")
+    payload = {"prompt": prompt, "steps": 6}
+    for attempt in range(4):
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=90)
+            if r.status_code == 200:
+                img_b64 = r.json().get("result", {}).get("image")
+                if img_b64:
+                    with open(out_path, "wb") as f:
+                        f.write(base64.b64decode(img_b64))
+                    return True
+            elif r.status_code == 429:
+                wait_s = 15 * (attempt + 1)
+                print(f"   Cloudflare 429 (rate limit), waiting {wait_s}s and retrying...")
+                time.sleep(wait_s)
+            else:
+                print(f"   Cloudflare failed ({r.status_code})")
+                time.sleep(5)
+        except Exception as e:
+            print(f"   Cloudflare error: {e}")
+            time.sleep(5)
     return False
 
 
-def generate_image(beat, characters, out_path):
+def generate_image(beat, characters, out_path, fallback_img=None):
     subj = beat.get("subject", "").lower()
     char_desc = ""
     if subj in characters:
@@ -136,10 +125,12 @@ def generate_image(beat, characters, out_path):
         char_desc = f", hero look: {characters['hero']}"
 
     full_prompt = f"{beat['image_prompt']}{char_desc}{DONGHUA_STYLE_SUFFIX}"
-    if HF_TOKEN and generate_image_hf(full_prompt, out_path):
-        return out_path
     if CF_ACCOUNT_ID and CF_API_TOKEN and generate_image_cloudflare(full_prompt, out_path):
+        time.sleep(2)  # 429 se bachne ke liye chhota gap
         return out_path
+    if fallback_img and os.path.exists(fallback_img):
+        print(f"   [Warning] Reusing previous image for {out_path} so video finishes cleanly.")
+        return fallback_img
     raise RuntimeError(f"Image generate nahi ho saki: {out_path}")
 
 
@@ -164,7 +155,7 @@ def build_beat_clip(img_path, audio_path, out_clip):
     vf = (
         f"scale=2304:1296:force_original_aspect_ratio=increase,"
         f"crop=2304:1296,"
-        f"zoompan=z='min(zoom+0.0006,1.10)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1920x1080:fps={fps},"
+        f"zoompan=z='min(zoom+0.0005,1.10)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1920x1080:fps={fps},"
         f"setsar=1,format=yuv420p"
     )
     cmd = [
@@ -223,16 +214,18 @@ def main():
         raise RuntimeError("Story mein koi beats nahi mile.")
 
     clip_files = []
-    print(f"2. Total {len(beats)} exact-synced beats bana rahe hain (har line ki apni photo + apna audio)...")
+    last_img = None
+    print(f"2. Total {len(beats)} exact-synced beats bana rahe hain...")
     for i, beat in enumerate(beats, start=1):
         print(f"   Beat {i}/{len(beats)} [{beat.get('subject', 'scene')}]")
         img_out = f"scenes/beat_{i:03d}.png"
         audio_out = f"audio/beat_{i:03d}.mp3"
         clip_out = f"clips/beat_{i:03d}.mp4"
 
-        generate_image(beat, characters, img_out)
+        used_img = generate_image(beat, characters, img_out, fallback_img=last_img)
+        last_img = used_img
         asyncio.run(make_audio(beat["narration"], audio_out))
-        build_beat_clip(img_out, audio_out, clip_out)
+        build_beat_clip(used_img, audio_out, clip_out)
         clip_files.append(clip_out)
 
     print("3. Saare exact-synced beats ko jodkar final video bana rahe hain...")
