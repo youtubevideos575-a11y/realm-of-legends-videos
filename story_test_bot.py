@@ -49,6 +49,12 @@ GEMINI_MODELS = [
     "gemini-3.6-flash",
 ]
 
+# Retry & Quota Stop-Loss Config
+MAX_RETRIES_PER_MODEL = 2   # 1st try + max 2 retries per model (never loops forever)
+TRANSLATE_BATCH_SIZE = 32   # Fewer API calls for long episodes
+GEMINI_QUOTA_EXHAUSTED = False
+GEMINI_LAST_ERROR = ""
+
 # Fixed Intro/Outro copy (same across every video)
 FIXED_INTRO_TITLE = "AI DUBBED DISCLAIMER"
 FIXED_INTRO_SUB = "Like, Subscribe & Comment your feedback\nif any improvement is needed!"
@@ -116,14 +122,23 @@ def download_video(url, out_path):
         raise RuntimeError("Video download failed or file is too small.")
 
 
-def call_gemini_rest(parts, timeout=180):
+def call_gemini_rest(parts, timeout=180, allow_single_line_fallback=True):
+    global GEMINI_QUOTA_EXHAUSTED, GEMINI_LAST_ERROR
+
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is empty in environment.")
-    last_err = None
+
+    if GEMINI_QUOTA_EXHAUSTED:
+        return ""
+
+    last_err = ""
+    any_429 = False
+
     for model in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
         payload = {"contents": [{"parts": parts}]}
-        for attempt in range(3):
+
+        for attempt in range(MAX_RETRIES_PER_MODEL + 1):
             try:
                 r = requests.post(url, json=payload, timeout=timeout)
                 if r.status_code == 200:
@@ -133,16 +148,40 @@ def call_gemini_rest(parts, timeout=180):
                         return ""
                     resp_parts = cands[0].get("content", {}).get("parts", [])
                     return resp_parts[0].get("text", "") if resp_parts else ""
-                if r.status_code in (429, 503):
-                    last_err = f"{model} HTTP {r.status_code}"
-                    time.sleep(3 * (attempt + 1))
-                else:
-                    last_err = f"{model} HTTP {r.status_code}"
+
+                if r.status_code == 429:
+                    any_429 = True
+                    last_err = f"{model} HTTP 429"
+                    if attempt < MAX_RETRIES_PER_MODEL:
+                        wait_sec = 2 * (attempt + 1)
+                        print(f"[429] {model} retry {attempt + 1}/{MAX_RETRIES_PER_MODEL}, sleeping {wait_sec}s...")
+                        time.sleep(wait_sec)
+                        continue
+                    print(f"[429 STOP] {model} hit max {MAX_RETRIES_PER_MODEL} retries; switching model.")
                     break
+
+                if r.status_code in (500, 502, 503, 504):
+                    last_err = f"{model} HTTP {r.status_code}"
+                    if attempt < MAX_RETRIES_PER_MODEL:
+                        time.sleep(2 * (attempt + 1))
+                        continue
+                    break
+
+                last_err = f"{model} HTTP {r.status_code}"
+                break
             except Exception as e:
                 last_err = f"{model} Exception: {e}"
-                time.sleep(2)
-    print(f"[Gemini Warning] All models failed ({last_err}).")
+                if attempt < MAX_RETRIES_PER_MODEL:
+                    time.sleep(2)
+                    continue
+                break
+
+    GEMINI_LAST_ERROR = last_err
+    if any_429:
+        GEMINI_QUOTA_EXHAUSTED = True
+        print(f"[Gemini Stop-Loss] Quota/429 hit across models ({last_err}). Skipping remaining Gemini calls in this run.")
+    else:
+        print(f"[Gemini Warning] All models failed ({last_err}).")
     return ""
 
 
@@ -176,16 +215,22 @@ def transcribe_with_whisper(audio_wav):
 
 
 def translate_single_line(src_text, dur):
+    if GEMINI_QUOTA_EXHAUSTED:
+        return src_text
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     prompt = (
         f"Translate this donghua dialogue into one short, natural {lang_name} line "
         f"(fits in {dur:.1f}s). Return ONLY the translated line:\n{src_text}"
     )
     raw = call_gemini_rest([{"text": prompt}], timeout=60).strip()
-    return raw.splitlines()[0].strip().strip('"').strip("'") if raw else ""
+    if not raw:
+        return src_text
+    return raw.splitlines()[0].strip().strip('"').strip("'")
 
 
 def translate_batch_with_gemini(batch_segments):
+    if GEMINI_QUOTA_EXHAUSTED:
+        return {}
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     items = [
         {"id": i, "dur": round(max(0.4, s["end"] - s["start"]), 2), "text": s["src_text"]}
@@ -219,21 +264,40 @@ Return STRICT JSON array ONLY with the SAME "id" values:
     return mapping
 
 
-def translate_all_segments(segments, batch_size=12):
+def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
     translated = []
     total = len(segments)
+    fallback_count = 0
+
     for start_idx in range(0, total, batch_size):
         batch = segments[start_idx:start_idx + batch_size]
+        if GEMINI_QUOTA_EXHAUSTED:
+            for seg in batch:
+                txt = (seg.get("src_text") or "").strip()
+                if txt:
+                    translated.append({"start": seg["start"], "end": seg["end"], "text": txt})
+                    fallback_count += 1
+            continue
+
         print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total}...")
         mapping = translate_batch_with_gemini(batch)
+
         for local_i, seg in enumerate(batch):
             en_text = mapping.get(local_i, "").strip()
-            if not en_text:
+            if not en_text and not GEMINI_QUOTA_EXHAUSTED:
                 en_text = translate_single_line(seg["src_text"], max(0.4, seg["end"] - seg["start"]))
+            if not en_text:
+                en_text = (seg.get("src_text") or "").strip()
+                fallback_count += 1
             if en_text:
                 translated.append({"start": seg["start"], "end": seg["end"], "text": en_text})
-        time.sleep(0.5)
-    print(f"Translated {len(translated)}/{total} lines.")
+
+        if GEMINI_QUOTA_EXHAUSTED:
+            print(f"[Translate Notice] Quota hit at segment {start_idx + len(batch)}/{total}; keeping remaining lines as fallback.")
+        else:
+            time.sleep(0.5)
+
+    print(f"Translated {len(translated)}/{total} lines (fallback/untranslated kept: {fallback_count}).")
     return translated
 
 
@@ -263,7 +327,28 @@ def build_chapters(translated_segs, total_dur):
 def generate_metadata_with_gemini(part_num, total_parts, sample_script, chapters_text):
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     part_tag = f" | Part {part_num}" if total_parts > 1 else ""
-    prompt = f"""
+    fallback_data = {
+        "title": f"Everyone Mocked the Weakest Cultivator—Until His Forbidden Power Awakened{part_tag}",
+        "summary_hook": (
+            "Betrayed and underestimated by everyone in his clan, a young cultivator unlocks an ancient forbidden power that shakes the heavens!\n\n"
+            "Watch this intense 3D Donghua cultivation saga dubbed in clear English with immersive sound effects."
+        ),
+        "tags": [
+            "donghua", "cultivation anime", "3d donghua", "english dubbed donghua",
+            "overpowered mc", "martial arts", "xianxia", "anime story", "full dubbed"
+        ],
+        "hook": "GOD AWAKENED",
+        "thumb_prompt": (
+            "Masterpiece 3D Chinese Donghua CGI key art thumbnail, Unreal Engine 5 render, 8k. "
+            "On the right side: a handsome powerful young male cultivator with glowing golden eyes and blazing dragon aura alongside a gorgeous celestial jade-beauty heroine in flowing silk robes, intense dramatic action pose. "
+            "On the left side: dark smoky moody background space for text. Cinematic rim lighting, ultra detailed faces, no text, no watermark"
+        )
+    }
+
+    if GEMINI_QUOTA_EXHAUSTED:
+        data = fallback_data
+    else:
+        prompt = f"""
 You are a top viral YouTube strategist for 3D Chinese Donghua & Cultivation Anime channels (like HUNG Supreme Evolution).
 Read this {lang_name} story excerpt (Part {part_num} of {total_parts}):
 ---
@@ -278,29 +363,13 @@ Return STRICT JSON ONLY (no markdown fences) with these exact keys:
   "thumb_prompt": "Masterpiece 3D Chinese Donghua CGI key art thumbnail, Unreal Engine 5 render, 8k resolution. On the RIGHT and CENTER-RIGHT: a handsome cool young male cultivator hero with glowing golden-blue eyes and flowing dark hair standing beside a stunning ethereal jade-beauty heroine in flowing silk robes with glowing celestial aura, intense dramatic expressions, blazing golden dragon spirit and magical energy swirling around them. On the LEFT third: dark moody atmospheric smoke and shadow space for bold text. Sharp focus, cinematic rim lighting, vibrant contrast, no text, no letters, no watermark"
 }}
 """
-    try:
-        raw = call_gemini_rest([{"text": prompt}], timeout=90).strip()
-        raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
-        data = json.loads(raw)
-    except Exception as e:
-        print(f"[Metadata Warning] Using viral fallback: {e}")
-        data = {
-            "title": f"Everyone Mocked the Weakest Cultivator—Until His Forbidden Power Awakened{part_tag}",
-            "summary_hook": (
-                "Betrayed and underestimated by everyone in his clan, a young cultivator unlocks an ancient forbidden power that shakes the heavens!\n\n"
-                "Watch this intense 3D Donghua cultivation saga dubbed in clear English with immersive sound effects."
-            ),
-            "tags": [
-                "donghua", "cultivation anime", "3d donghua", "english dubbed donghua",
-                "overpowered mc", "martial arts", "xianxia", "anime story", "full dubbed"
-            ],
-            "hook": "GOD AWAKENED",
-            "thumb_prompt": (
-                "Masterpiece 3D Chinese Donghua CGI key art thumbnail, Unreal Engine 5 render, 8k. "
-                "On the right side: a handsome powerful young male cultivator with glowing golden eyes and blazing dragon aura alongside a gorgeous celestial jade-beauty heroine in flowing silk robes, intense dramatic action pose. "
-                "On the left side: dark smoky moody background space for text. Cinematic rim lighting, ultra detailed faces, no text, no watermark"
-            )
-        }
+        try:
+            raw = call_gemini_rest([{"text": prompt}], timeout=90).strip()
+            raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+            data = json.loads(raw)
+        except Exception as e:
+            print(f"[Metadata Warning] Using viral fallback: {e}")
+            data = fallback_data
 
     full_desc = (
         f"{data.get('summary_hook', '')}\n\n"
@@ -668,7 +737,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     if os.path.exists(full_orig_wav):
         os.remove(full_orig_wav)
 
-    translated_segs = translate_all_segments(raw_segs, batch_size=12)
+    translated_segs = translate_all_segments(raw_segs, batch_size=TRANSLATE_BATCH_SIZE)
     sample_script = " ".join([s["text"] for s in translated_segs[:80]])
     chapters_text = build_chapters(translated_segs, total_dur)
 
