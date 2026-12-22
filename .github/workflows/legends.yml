@@ -36,6 +36,14 @@ on:
         options:
           - "1"
           - "0"
+      test_mode:
+        description: "Test mode? (0 = normal, 1 = test)"
+        required: false
+        default: "0"
+        type: choice
+        options:
+          - "0"
+          - "1"
 
 jobs:
   dub_and_upload:
@@ -77,6 +85,7 @@ jobs:
           START_PART: ${{ github.event.inputs.start_part }}
           KEEP_ORIG_AUDIO: ${{ github.event.inputs.keep_orig_audio }}
           USE_SEPARATOR: ${{ github.event.inputs.use_separator }}
+          TEST_MODE: ${{ github.event.inputs.test_mode }}
           DEMUCS_MODEL: "htdemucs"
           BG_VOLUME: "0.35"
           SKIP_UNTRANSLATED_TTS: "0"
