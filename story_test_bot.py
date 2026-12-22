@@ -891,12 +891,33 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     main_dub_mp4 = os.path.join(part_dir, f"main_part_{part_num}.mp4")
     if KEEP_ORIG_AUDIO and BG_VOLUME > 0:
         run_cmd([
-            "ffmpeg", "-y", "-i", bg_source, "-i", merged_audio,
-            "-filter_complex", f"[0:a]volume={BG_VOLUME}[bg];[1:a]volume=1.0[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]",
-            "-map", "0:v:0", "-map", "[outa]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", main_dub_mp4
+            "ffmpeg", "-y",
+            "-i", bg_source,
+            "-i", merged_audio,
+            "-i", part_mp4,
+            "-filter_complex",
+            f"[0:a]volume={BG_VOLUME}[bg];[1:a]volume=1.0[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]",
+            "-map", "2:v:0",
+            "-map", "[outa]",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-shortest",
+            main_dub_mp4,
         ])
     else:
-        run_cmd(["ffmpeg", "-y", "-i", part_mp4, "-i", merged_audio, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", main_dub_mp4])
+        run_cmd([
+            "ffmpeg", "-y",
+            "-i", part_mp4,
+            "-i", merged_audio,
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-shortest",
+            main_dub_mp4,
+        ])
 
     final_mp4 = os.path.join(part_dir, f"final_part_{part_num}.mp4")
     attach_intro_outro(main_dub_mp4, part_num, total_parts, part_dir, final_mp4)
@@ -938,4 +959,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
