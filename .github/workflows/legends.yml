@@ -45,7 +45,7 @@ on:
           - "0"
           - "1"
       test_story:
-        description: "Test story / script (optional)"
+        description: "Test story / short note (keep empty or short)"
         required: false
         default: ""
         type: string
@@ -95,6 +95,7 @@ jobs:
           DEMUCS_MODEL: "htdemucs"
           BG_VOLUME: "0.35"
           SKIP_UNTRANSLATED_TTS: "0"
+          TRANSLATE_LINE_RETRIES: "2"
           WHISPER_MODEL: "base"
           PYTHONUNBUFFERED: "1"
         run: |
