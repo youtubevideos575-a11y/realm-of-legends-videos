@@ -18,6 +18,12 @@ from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
+try:
+    from deep_translator import GoogleTranslator, MyMemoryTranslator
+except Exception:
+    GoogleTranslator = None
+    MyMemoryTranslator = None
+
 # ================= CONFIG =================
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
@@ -54,6 +60,8 @@ MAX_RETRIES_PER_MODEL = 2   # 1st try + max 2 retries per model (never loops for
 TRANSLATE_BATCH_SIZE = 32   # Fewer API calls for long episodes
 GEMINI_QUOTA_EXHAUSTED = False
 GEMINI_LAST_ERROR = ""
+FALLBACK_TRANSLATOR_DEAD = False
+TRANSLATION_CACHE = {}
 
 # Fixed Intro/Outro copy (same across every video)
 FIXED_INTRO_TITLE = "AI DUBBED DISCLAIMER"
@@ -122,11 +130,11 @@ def download_video(url, out_path):
         raise RuntimeError("Video download failed or file is too small.")
 
 
-def call_gemini_rest(parts, timeout=180, allow_single_line_fallback=True):
+def call_gemini_rest(parts, timeout=180):
     global GEMINI_QUOTA_EXHAUSTED, GEMINI_LAST_ERROR
 
     if not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY is empty in environment.")
+        return ""
 
     if GEMINI_QUOTA_EXHAUSTED:
         return ""
@@ -179,9 +187,50 @@ def call_gemini_rest(parts, timeout=180, allow_single_line_fallback=True):
     GEMINI_LAST_ERROR = last_err
     if any_429:
         GEMINI_QUOTA_EXHAUSTED = True
-        print(f"[Gemini Stop-Loss] Quota/429 hit across models ({last_err}). Skipping remaining Gemini calls in this run.")
+        print(f"[Gemini Stop-Loss] Quota/429 hit across models ({last_err}). Switching to fallback translator.")
     else:
         print(f"[Gemini Warning] All models failed ({last_err}).")
+    return ""
+
+
+def translate_fallback_line(src_text):
+    global FALLBACK_TRANSLATOR_DEAD
+
+    txt = (src_text or "").strip()
+    if not txt:
+        return ""
+    if txt in TRANSLATION_CACHE:
+        return TRANSLATION_CACHE[txt]
+    if FALLBACK_TRANSLATOR_DEAD:
+        return ""
+
+    target = "en" if TARGET_LANG == "en" else "hi"
+
+    # Backup 1: GoogleTranslator (no API key)
+    if GoogleTranslator is not None:
+        for attempt in range(2):
+            try:
+                out = GoogleTranslator(source="auto", target=target).translate(txt)
+                if out and out.strip():
+                    res = out.strip()
+                    TRANSLATION_CACHE[txt] = res
+                    return res
+            except Exception:
+                time.sleep(0.5 * (attempt + 1))
+
+    # Backup 2: MyMemoryTranslator (no API key)
+    if MyMemoryTranslator is not None:
+        for attempt in range(2):
+            try:
+                out = MyMemoryTranslator(source="zh-CN", target=target).translate(txt)
+                if out and out.strip():
+                    res = out.strip()
+                    TRANSLATION_CACHE[txt] = res
+                    return res
+            except Exception:
+                time.sleep(0.5 * (attempt + 1))
+
+    FALLBACK_TRANSLATOR_DEAD = True
     return ""
 
 
@@ -215,21 +264,30 @@ def transcribe_with_whisper(audio_wav):
 
 
 def translate_single_line(src_text, dur):
-    if GEMINI_QUOTA_EXHAUSTED:
-        return src_text
-    lang_name = "English" if TARGET_LANG == "en" else "Hindi"
-    prompt = (
-        f"Translate this donghua dialogue into one short, natural {lang_name} line "
-        f"(fits in {dur:.1f}s). Return ONLY the translated line:\n{src_text}"
-    )
-    raw = call_gemini_rest([{"text": prompt}], timeout=60).strip()
-    if not raw:
-        return src_text
-    return raw.splitlines()[0].strip().strip('"').strip("'")
+    if src_text in TRANSLATION_CACHE:
+        return TRANSLATION_CACHE[src_text]
+
+    if not GEMINI_QUOTA_EXHAUSTED and GEMINI_API_KEY:
+        lang_name = "English" if TARGET_LANG == "en" else "Hindi"
+        prompt = (
+            f"Translate this donghua dialogue into one short, natural {lang_name} line "
+            f"(fits in {dur:.1f}s). Return ONLY the translated line:\n{src_text}"
+        )
+        raw = call_gemini_rest([{"text": prompt}], timeout=60).strip()
+        if raw:
+            line = raw.splitlines()[0].strip().strip('"').strip("'")
+            if line:
+                TRANSLATION_CACHE[src_text] = line
+                return line
+
+    fb = translate_fallback_line(src_text)
+    if fb:
+        return fb
+    return src_text
 
 
 def translate_batch_with_gemini(batch_segments):
-    if GEMINI_QUOTA_EXHAUSTED:
+    if GEMINI_QUOTA_EXHAUSTED or not GEMINI_API_KEY:
         return {}
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     items = [
@@ -267,37 +325,53 @@ Return STRICT JSON array ONLY with the SAME "id" values:
 def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
     translated = []
     total = len(segments)
+    gemini_count = 0
     fallback_count = 0
+    raw_kept = 0
 
     for start_idx in range(0, total, batch_size):
         batch = segments[start_idx:start_idx + batch_size]
-        if GEMINI_QUOTA_EXHAUSTED:
-            for seg in batch:
-                txt = (seg.get("src_text") or "").strip()
-                if txt:
-                    translated.append({"start": seg["start"], "end": seg["end"], "text": txt})
-                    fallback_count += 1
-            continue
+        uncached = [s for s in batch if s["src_text"] not in TRANSLATION_CACHE]
 
-        print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total}...")
-        mapping = translate_batch_with_gemini(batch)
+        mapping = {}
+        if uncached and not GEMINI_QUOTA_EXHAUSTED and GEMINI_API_KEY:
+            print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via Gemini...")
+            mapping = translate_batch_with_gemini(batch)
+        elif uncached:
+            print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via Backup Translator...")
 
         for local_i, seg in enumerate(batch):
-            en_text = mapping.get(local_i, "").strip()
-            if not en_text and not GEMINI_QUOTA_EXHAUSTED:
-                en_text = translate_single_line(seg["src_text"], max(0.4, seg["end"] - seg["start"]))
-            if not en_text:
-                en_text = (seg.get("src_text") or "").strip()
-                fallback_count += 1
-            if en_text:
-                translated.append({"start": seg["start"], "end": seg["end"], "text": en_text})
+            src = (seg.get("src_text") or "").strip()
+            if not src:
+                continue
 
-        if GEMINI_QUOTA_EXHAUSTED:
-            print(f"[Translate Notice] Quota hit at segment {start_idx + len(batch)}/{total}; keeping remaining lines as fallback.")
-        else:
+            if src in TRANSLATION_CACHE:
+                out_text = TRANSLATION_CACHE[src]
+                translated.append({"start": seg["start"], "end": seg["end"], "text": out_text})
+                continue
+
+            out_text = mapping.get(local_i, "").strip()
+            if out_text:
+                TRANSLATION_CACHE[src] = out_text
+                gemini_count += 1
+            else:
+                fb = translate_fallback_line(src)
+                if fb:
+                    out_text = fb
+                    fallback_count += 1
+                else:
+                    out_text = src
+                    raw_kept += 1
+
+            translated.append({"start": seg["start"], "end": seg["end"], "text": out_text})
+
+        if not GEMINI_QUOTA_EXHAUSTED and GEMINI_API_KEY:
             time.sleep(0.5)
 
-    print(f"Translated {len(translated)}/{total} lines (fallback/untranslated kept: {fallback_count}).")
+    print(
+        f"Translated {len(translated)}/{total} lines "
+        f"(Gemini: {gemini_count}, Backup: {fallback_count}, Raw kept: {raw_kept})."
+    )
     return translated
 
 
@@ -345,7 +419,7 @@ def generate_metadata_with_gemini(part_num, total_parts, sample_script, chapters
         )
     }
 
-    if GEMINI_QUOTA_EXHAUSTED:
+    if GEMINI_QUOTA_EXHAUSTED or not GEMINI_API_KEY:
         data = fallback_data
     else:
         prompt = f"""
