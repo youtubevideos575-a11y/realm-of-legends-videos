@@ -36,10 +36,12 @@ START_PART = max(1, int(os.environ.get("START_PART", "1")))
 MAX_PARTS_PER_RUN = 1  # Har run mein 1 part (6 ghante ke andar 100% safe finish)
 
 PART_SEC = 3600        # 1 hour per part
-MAX_ATEMPO = 1.55      # Natural speech speed-up cap
-KEEP_ORIG_AUDIO = os.environ.get("KEEP_ORIG_AUDIO", "0").strip() == "1"
-BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.0" if not KEEP_ORIG_AUDIO else "0.08"))
-SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "1").strip() == "1"
+MAX_ATEMPO = 1.55      # Natural speech speed-up cap (timing preserved)
+KEEP_ORIG_AUDIO = os.environ.get("KEEP_ORIG_AUDIO", "1").strip() == "1"
+USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "1").strip() == "1"
+DEMUCS_MODEL = os.environ.get("DEMUCS_MODEL", "htdemucs").strip()
+BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.35" if KEEP_ORIG_AUDIO else "0.0"))
+SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "0").strip() == "1"
 WORK_DIR = "work_dub"
 
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "base").strip()
@@ -60,6 +62,7 @@ GEMINI_MODELS = [
 # Retry & Quota Stop-Loss Config
 MAX_RETRIES_PER_MODEL = 2   # 1st try + max 2 retries per model (never loops forever)
 TRANSLATE_BATCH_SIZE = 32   # Fewer API calls for long episodes
+TRANSLATE_LINE_RETRIES = max(1, min(3, int(os.environ.get("TRANSLATE_LINE_RETRIES", "2"))))
 GEMINI_QUOTA_EXHAUSTED = False
 GEMINI_LAST_ERROR = ""
 TRANSLATION_CACHE = {}
@@ -105,6 +108,37 @@ def get_duration(file_path):
     return float(run_cmd(cmd).strip())
 
 
+def separate_instrumental_audio(part_mp4, part_dir):
+    """Demucs se Chinese vocals alag karke sirf BGM/SFX (no_vocals) nikalta hai."""
+    raw_wav = os.path.join(part_dir, "sep_input.wav")
+    run_cmd(["ffmpeg", "-y", "-i", part_mp4, "-vn", "-ac", "2", "-ar", "44100", raw_wav])
+
+    sep_out = os.path.join(part_dir, "demucs_out")
+    os.makedirs(sep_out, exist_ok=True)
+    print(f"Separating Chinese vocals with Demucs ({DEMUCS_MODEL}, two-stems=vocals)...")
+    run_cmd([
+        "demucs",
+        "-n", DEMUCS_MODEL,
+        "--two-stems", "vocals",
+        "-o", sep_out,
+        raw_wav,
+    ])
+
+    base_name = os.path.splitext(os.path.basename(raw_wav))[0]
+    no_vocals_path = os.path.join(sep_out, DEMUCS_MODEL, base_name, "no_vocals.wav")
+    if not os.path.exists(no_vocals_path):
+        for root, _, files in os.walk(sep_out):
+            if "no_vocals.wav" in files:
+                no_vocals_path = os.path.join(root, "no_vocals.wav")
+                break
+    if not os.path.exists(no_vocals_path):
+        raise RuntimeError("Demucs no_vocals.wav not found.")
+
+    clean_bg_wav = os.path.join(part_dir, "bg_instrumental.wav")
+    run_cmd(["ffmpeg", "-y", "-i", no_vocals_path, "-ar", "44100", "-ac", "2", clean_bg_wav])
+    return clean_bg_wav
+
+
 def get_whisper_model():
     global WHISPER_MODEL
     if WHISPER_MODEL is None:
@@ -124,21 +158,24 @@ def extract_drive_id(url):
 def download_video(url, out_path):
     print(f"Downloading video from: {url}")
     file_id = extract_drive_id(url)
-    if file_id:
-        gdown.download(id=file_id, output=out_path, quiet=False)
-    else:
-        gdown.download(url, output=out_path, quiet=False, fuzzy=True)
-    if not os.path.exists(out_path) or os.path.getsize(out_path) < 10000:
-        raise RuntimeError("Video download failed or file is too small.")
+    for attempt in range(3):
+        try:
+            if file_id:
+                gdown.download(id=file_id, output=out_path, quiet=False)
+            else:
+                gdown.download(url, output=out_path, quiet=False, fuzzy=True)
+            if os.path.exists(out_path) and os.path.getsize(out_path) >= 10000:
+                return
+        except Exception as e:
+            print(f"[Download Warning] attempt {attempt + 1}/3: {e}")
+        time.sleep(3 * (attempt + 1))
+    raise RuntimeError("Video download failed or file is too small.")
 
 
 def call_gemini_rest(parts, timeout=180):
     global GEMINI_QUOTA_EXHAUSTED, GEMINI_LAST_ERROR
 
-    if not GEMINI_API_KEY:
-        return ""
-
-    if GEMINI_QUOTA_EXHAUSTED:
+    if not GEMINI_API_KEY or GEMINI_QUOTA_EXHAUSTED:
         return ""
 
     last_err = ""
@@ -207,9 +244,8 @@ def translate_fallback_line(src_text):
     target = "en" if TARGET_LANG == "en" else "hi"
     last_err = ""
 
-    # 1. GoogleTranslator (no API key)
     if GoogleTranslator is not None:
-        for attempt in range(2):
+        for attempt in range(TRANSLATE_LINE_RETRIES):
             try:
                 out = GoogleTranslator(source="auto", target=target).translate(txt)
                 if out and out.strip():
@@ -222,9 +258,8 @@ def translate_fallback_line(src_text):
     else:
         last_err = "deep-translator not installed"
 
-    # 2. MyMemoryTranslator (no API key)
     if MyMemoryTranslator is not None:
-        for attempt in range(2):
+        for attempt in range(TRANSLATE_LINE_RETRIES):
             try:
                 out = MyMemoryTranslator(source="zh-CN", target=target).translate(txt)
                 if out and out.strip():
@@ -239,6 +274,32 @@ def translate_fallback_line(src_text):
         print(f"[Backup Translator Error] {last_err}")
         FALLBACK_ERROR_LOGGED = True
     return ""
+
+
+def translate_single_line_with_retry(src_text, dur):
+    """Batch mein chhooti line ke liye 1-2 baar Gemini retry, fir backup translator."""
+    if src_text in TRANSLATION_CACHE:
+        return TRANSLATION_CACHE[src_text], "cache"
+
+    lang_name = "English" if TARGET_LANG == "en" else "Hindi"
+    if GEMINI_API_KEY and not GEMINI_QUOTA_EXHAUSTED:
+        for retry_idx in range(1, TRANSLATE_LINE_RETRIES + 1):
+            prompt = (
+                f"Translate this dialogue into one short, natural {lang_name} dub line "
+                f"(fits in {dur:.1f}s). Return ONLY the translated line:\n{src_text}"
+            )
+            raw = call_gemini_rest([{"text": prompt}], timeout=45).strip()
+            if raw:
+                line = raw.splitlines()[0].strip().strip('"').strip("'")
+                if line:
+                    TRANSLATION_CACHE[src_text] = line
+                    return line, "gemini"
+            time.sleep(0.8 * retry_idx)
+
+    fb = translate_fallback_line(src_text)
+    if fb:
+        return fb, "backup"
+    return "", "failed"
 
 
 def transcribe_with_whisper(audio_wav):
@@ -268,29 +329,6 @@ def transcribe_with_whisper(audio_wav):
         })
     print(f"Detected {len(results)} speech segments.")
     return results
-
-
-def translate_single_line(src_text, dur):
-    if src_text in TRANSLATION_CACHE:
-        return TRANSLATION_CACHE[src_text]
-
-    if not GEMINI_QUOTA_EXHAUSTED and GEMINI_API_KEY:
-        lang_name = "English" if TARGET_LANG == "en" else "Hindi"
-        prompt = (
-            f"Translate this donghua dialogue into one short, natural {lang_name} line "
-            f"(fits in {dur:.1f}s). Return ONLY the translated line:\n{src_text}"
-        )
-        raw = call_gemini_rest([{"text": prompt}], timeout=60).strip()
-        if raw:
-            line = raw.splitlines()[0].strip().strip('"').strip("'")
-            if line:
-                TRANSLATION_CACHE[src_text] = line
-                return line
-
-    fb = translate_fallback_line(src_text)
-    if fb:
-        return fb
-    return "" if SKIP_UNTRANSLATED_TTS else src_text
 
 
 def translate_batch_with_gemini(batch_segments):
@@ -362,9 +400,13 @@ def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
                 TRANSLATION_CACHE[src] = out_text
                 gemini_count += 1
             else:
-                fb = translate_fallback_line(src)
-                if fb:
-                    out_text = fb
+                dur = max(0.4, float(seg["end"]) - float(seg["start"]))
+                retried_text, source = translate_single_line_with_retry(src, dur)
+                if source == "gemini":
+                    out_text = retried_text
+                    gemini_count += 1
+                elif source == "backup":
+                    out_text = retried_text
                     fallback_count += 1
                 else:
                     raw_kept += 1
@@ -403,7 +445,7 @@ def build_chapters(translated_segs, total_dur):
         snippet = ""
         for seg in translated_segs:
             if seg["start"] >= t:
-                words = seg["text"].split()[:6]
+                words = (seg.get("text") or "").split()[:6]
                 snippet = " ".join(words).strip(".,!?")
                 break
         label = snippet.title() if len(snippet) > 6 else f"Chapter {len(lines) + 1}"
@@ -453,7 +495,8 @@ Return STRICT JSON ONLY (no markdown fences) with these exact keys:
         try:
             raw = call_gemini_rest([{"text": prompt}], timeout=90).strip()
             raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
-            data = json.loads(raw)
+            parsed = json.loads(raw)
+            data = {**fallback_data, **(parsed if isinstance(parsed, dict) else {})}
         except Exception as e:
             print(f"[Metadata Warning] Using viral fallback: {e}")
             data = fallback_data
@@ -831,10 +874,19 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     merged_audio = os.path.join(part_dir, "merged_dub.wav")
     build_synced_audio_track(translated_segs, total_dur, merged_audio, temp_dir)
 
+    bg_source = part_mp4
+    if KEEP_ORIG_AUDIO and BG_VOLUME > 0 and USE_SEPARATOR:
+        try:
+            bg_source = separate_instrumental_audio(part_mp4, part_dir)
+            print(f"Using separated instrumental audio: {bg_source}")
+        except Exception as e:
+            print(f"[Separator Warning] Falling back to original audio: {e}")
+            bg_source = part_mp4
+
     main_dub_mp4 = os.path.join(part_dir, f"main_part_{part_num}.mp4")
-    if BG_VOLUME > 0:
+    if KEEP_ORIG_AUDIO and BG_VOLUME > 0:
         run_cmd([
-            "ffmpeg", "-y", "-i", part_mp4, "-i", merged_audio,
+            "ffmpeg", "-y", "-i", bg_source, "-i", merged_audio,
             "-filter_complex", f"[0:a]volume={BG_VOLUME}[bg];[1:a]volume=1.0[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]",
             "-map", "0:v:0", "-map", "[outa]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", main_dub_mp4
         ])
