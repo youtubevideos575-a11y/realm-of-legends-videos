@@ -60,8 +60,8 @@ MAX_RETRIES_PER_MODEL = 2   # 1st try + max 2 retries per model (never loops for
 TRANSLATE_BATCH_SIZE = 32   # Fewer API calls for long episodes
 GEMINI_QUOTA_EXHAUSTED = False
 GEMINI_LAST_ERROR = ""
-FALLBACK_TRANSLATOR_DEAD = False
 TRANSLATION_CACHE = {}
+FALLBACK_ERROR_LOGGED = False
 
 # Fixed Intro/Outro copy (same across every video)
 FIXED_INTRO_TITLE = "AI DUBBED DISCLAIMER"
@@ -194,19 +194,18 @@ def call_gemini_rest(parts, timeout=180):
 
 
 def translate_fallback_line(src_text):
-    global FALLBACK_TRANSLATOR_DEAD
+    global FALLBACK_ERROR_LOGGED
 
     txt = (src_text or "").strip()
     if not txt:
         return ""
     if txt in TRANSLATION_CACHE:
         return TRANSLATION_CACHE[txt]
-    if FALLBACK_TRANSLATOR_DEAD:
-        return ""
 
     target = "en" if TARGET_LANG == "en" else "hi"
+    last_err = ""
 
-    # Backup 1: GoogleTranslator (no API key)
+    # 1. GoogleTranslator (no API key)
     if GoogleTranslator is not None:
         for attempt in range(2):
             try:
@@ -215,10 +214,13 @@ def translate_fallback_line(src_text):
                     res = out.strip()
                     TRANSLATION_CACHE[txt] = res
                     return res
-            except Exception:
+            except Exception as e:
+                last_err = f"GoogleTranslator: {e}"
                 time.sleep(0.5 * (attempt + 1))
+    else:
+        last_err = "deep-translator not installed"
 
-    # Backup 2: MyMemoryTranslator (no API key)
+    # 2. MyMemoryTranslator (no API key)
     if MyMemoryTranslator is not None:
         for attempt in range(2):
             try:
@@ -227,10 +229,13 @@ def translate_fallback_line(src_text):
                     res = out.strip()
                     TRANSLATION_CACHE[txt] = res
                     return res
-            except Exception:
+            except Exception as e:
+                last_err = f"MyMemoryTranslator: {e}"
                 time.sleep(0.5 * (attempt + 1))
 
-    FALLBACK_TRANSLATOR_DEAD = True
+    if not FALLBACK_ERROR_LOGGED:
+        print(f"[Backup Translator Error] {last_err}")
+        FALLBACK_ERROR_LOGGED = True
     return ""
 
 
@@ -372,6 +377,12 @@ def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
         f"Translated {len(translated)}/{total} lines "
         f"(Gemini: {gemini_count}, Backup: {fallback_count}, Raw kept: {raw_kept})."
     )
+
+    if total > 0 and raw_kept > total * 0.5:
+        raise RuntimeError(
+            f"Translation failed for most lines (Raw kept: {raw_kept}/{total}). "
+            f"Check deep-translator install / network before uploading."
+        )
     return translated
 
 
