@@ -37,7 +37,9 @@ MAX_PARTS_PER_RUN = 1  # Har run mein 1 part (6 ghante ke andar 100% safe finish
 
 PART_SEC = 3600        # 1 hour per part
 MAX_ATEMPO = 1.55      # Natural speech speed-up cap
-BG_VOLUME = 0.08       # Original BGM/SFX balance
+KEEP_ORIG_AUDIO = os.environ.get("KEEP_ORIG_AUDIO", "0").strip() == "1"
+BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.0" if not KEEP_ORIG_AUDIO else "0.08"))
+SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "1").strip() == "1"
 WORK_DIR = "work_dub"
 
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "base").strip()
@@ -288,7 +290,7 @@ def translate_single_line(src_text, dur):
     fb = translate_fallback_line(src_text)
     if fb:
         return fb
-    return src_text
+    return "" if SKIP_UNTRANSLATED_TTS else src_text
 
 
 def translate_batch_with_gemini(batch_segments):
@@ -365,8 +367,8 @@ def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
                     out_text = fb
                     fallback_count += 1
                 else:
-                    out_text = src
                     raw_kept += 1
+                    out_text = "" if SKIP_UNTRANSLATED_TTS else src
 
             translated.append({"start": seg["start"], "end": seg["end"], "text": out_text})
 
@@ -590,7 +592,7 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
         slot_dur = end_t - start_t
         raw_mp3 = os.path.join(temp_dir, f"s_{j:05d}.mp3")
         fitted_wav = os.path.join(temp_dir, f"f_{j:05d}.wav")
-        ok = asyncio.run(tts_one(seg["text"], raw_mp3))
+        ok = asyncio.run(tts_one(seg.get("text", ""), raw_mp3))
         if ok and os.path.exists(raw_mp3):
             tts_dur = get_duration(raw_mp3)
             if tts_dur > 0.1:
@@ -823,7 +825,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
         os.remove(full_orig_wav)
 
     translated_segs = translate_all_segments(raw_segs, batch_size=TRANSLATE_BATCH_SIZE)
-    sample_script = " ".join([s["text"] for s in translated_segs[:80]])
+    sample_script = " ".join([s["text"] for s in translated_segs[:80] if s.get("text")])
     chapters_text = build_chapters(translated_segs, total_dur)
 
     merged_audio = os.path.join(part_dir, "merged_dub.wav")
