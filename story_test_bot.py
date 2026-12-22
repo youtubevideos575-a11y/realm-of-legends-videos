@@ -59,11 +59,11 @@ GEMINI_MODELS = [
     "gemini-3.6-flash",
 ]
 
-# Retry & Quota Stop-Loss Config
-MAX_RETRIES_PER_MODEL = 2   # 1st try + max 2 retries per model (never loops forever)
-TRANSLATE_BATCH_SIZE = 32   # Fewer API calls for long episodes
+# Retry & Quota Cooldown Config
+MAX_RETRIES_PER_MODEL = 2   # 1st try + max 2 retries per model
+TRANSLATE_BATCH_SIZE = 16   # Smaller batches reduce 429 spikes
 TRANSLATE_LINE_RETRIES = max(1, min(3, int(os.environ.get("TRANSLATE_LINE_RETRIES", "2"))))
-GEMINI_QUOTA_EXHAUSTED = False
+GEMINI_COOLDOWN_UNTIL = 0.0
 GEMINI_LAST_ERROR = ""
 TRANSLATION_CACHE = {}
 FALLBACK_ERROR_LOGGED = False
@@ -172,10 +172,14 @@ def download_video(url, out_path):
     raise RuntimeError("Video download failed or file is too small.")
 
 
-def call_gemini_rest(parts, timeout=180):
-    global GEMINI_QUOTA_EXHAUSTED, GEMINI_LAST_ERROR
+def gemini_available():
+    return bool(GEMINI_API_KEY) and time.time() >= GEMINI_COOLDOWN_UNTIL
 
-    if not GEMINI_API_KEY or GEMINI_QUOTA_EXHAUSTED:
+
+def call_gemini_rest(parts, timeout=180):
+    global GEMINI_COOLDOWN_UNTIL, GEMINI_LAST_ERROR
+
+    if not gemini_available():
         return ""
 
     last_err = ""
@@ -200,7 +204,7 @@ def call_gemini_rest(parts, timeout=180):
                     any_429 = True
                     last_err = f"{model} HTTP 429"
                     if attempt < MAX_RETRIES_PER_MODEL:
-                        wait_sec = 2 * (attempt + 1)
+                        wait_sec = 3 * (attempt + 1)
                         print(f"[429] {model} retry {attempt + 1}/{MAX_RETRIES_PER_MODEL}, sleeping {wait_sec}s...")
                         time.sleep(wait_sec)
                         continue
@@ -225,8 +229,8 @@ def call_gemini_rest(parts, timeout=180):
 
     GEMINI_LAST_ERROR = last_err
     if any_429:
-        GEMINI_QUOTA_EXHAUSTED = True
-        print(f"[Gemini Stop-Loss] Quota/429 hit across models ({last_err}). Switching to fallback translator.")
+        GEMINI_COOLDOWN_UNTIL = time.time() + 45.0
+        print(f"[Gemini Cooldown] 429 across models ({last_err}). Pausing Gemini for 45s.")
     else:
         print(f"[Gemini Warning] All models failed ({last_err}).")
     return ""
@@ -245,16 +249,17 @@ def translate_fallback_line(src_text):
     last_err = ""
 
     if GoogleTranslator is not None:
-        for attempt in range(TRANSLATE_LINE_RETRIES):
-            try:
-                out = GoogleTranslator(source="auto", target=target).translate(txt)
-                if out and out.strip():
-                    res = out.strip()
-                    TRANSLATION_CACHE[txt] = res
-                    return res
-            except Exception as e:
-                last_err = f"GoogleTranslator: {e}"
-                time.sleep(0.5 * (attempt + 1))
+        for src_lang in ("zh-CN", "auto"):
+            for attempt in range(TRANSLATE_LINE_RETRIES):
+                try:
+                    out = GoogleTranslator(source=src_lang, target=target).translate(txt)
+                    if out and out.strip():
+                        res = out.strip()
+                        TRANSLATION_CACHE[txt] = res
+                        return res
+                except Exception as e:
+                    last_err = f"GoogleTranslator({src_lang}): {e}"
+                    time.sleep(0.8 * (attempt + 1))
     else:
         last_err = "deep-translator not installed"
 
@@ -268,7 +273,7 @@ def translate_fallback_line(src_text):
                     return res
             except Exception as e:
                 last_err = f"MyMemoryTranslator: {e}"
-                time.sleep(0.5 * (attempt + 1))
+                time.sleep(1.0 * (attempt + 1))
 
     if not FALLBACK_ERROR_LOGGED:
         print(f"[Backup Translator Error] {last_err}")
@@ -282,7 +287,7 @@ def translate_single_line_with_retry(src_text, dur):
         return TRANSLATION_CACHE[src_text], "cache"
 
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
-    if GEMINI_API_KEY and not GEMINI_QUOTA_EXHAUSTED:
+    if gemini_available():
         for retry_idx in range(1, TRANSLATE_LINE_RETRIES + 1):
             prompt = (
                 f"Translate this dialogue into one short, natural {lang_name} dub line "
@@ -332,7 +337,7 @@ def transcribe_with_whisper(audio_wav):
 
 
 def translate_batch_with_gemini(batch_segments):
-    if GEMINI_QUOTA_EXHAUSTED or not GEMINI_API_KEY:
+    if not gemini_available():
         return {}
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     items = [
@@ -379,7 +384,7 @@ def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
         uncached = [s for s in batch if s["src_text"] not in TRANSLATION_CACHE]
 
         mapping = {}
-        if uncached and not GEMINI_QUOTA_EXHAUSTED and GEMINI_API_KEY:
+        if uncached and gemini_available():
             print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via Gemini...")
             mapping = translate_batch_with_gemini(batch)
         elif uncached:
@@ -414,7 +419,7 @@ def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
 
             translated.append({"start": seg["start"], "end": seg["end"], "text": out_text})
 
-        if not GEMINI_QUOTA_EXHAUSTED and GEMINI_API_KEY:
+        if gemini_available():
             time.sleep(0.5)
 
     print(
@@ -474,7 +479,7 @@ def generate_metadata_with_gemini(part_num, total_parts, sample_script, chapters
         )
     }
 
-    if GEMINI_QUOTA_EXHAUSTED or not GEMINI_API_KEY:
+    if not gemini_available():
         data = fallback_data
     else:
         prompt = f"""
