@@ -38,11 +38,18 @@ jobs:
       - name: Install system dependencies (FFmpeg)
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1 fonts-dejavu-core
+
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install edge-tts gdown requests pillow google-auth google-auth-oauthlib google-api-python-client faster-whisper deep-translator
+          pip install --no-cache-dir edge-tts gdown requests pillow google-auth google-auth-oauthlib google-api-python-client faster-whisper deep-translator demucs soundfile
+
+      - name: Verify script & separator imports
+        run: |
+          python -m py_compile story_test_bot.py
+          python -c "import deep_translator, edge_tts, faster_whisper, demucs; print('DEPS_OK')"
+
       - name: Run Dubbing & Upload Bot
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -52,6 +59,14 @@ jobs:
           INPUT: ${{ github.event.inputs.input }}
           LANGUAGE: ${{ github.event.inputs.language }}
           START_PART: ${{ github.event.inputs.start_part }}
+          KEEP_ORIG_AUDIO: "1"
+          USE_SEPARATOR: "1"
+          DEMUCS_MODEL: "htdemucs"
+          BG_VOLUME: "0.35"
+          SKIP_UNTRANSLATED_TTS: "0"
+          TRANSLATE_LINE_RETRIES: "2"
+          WHISPER_MODEL: "base"
+          PYTHONUNBUFFERED: "1"
         run: |
           python story_test_bot.py
 
