@@ -21,13 +21,21 @@ on:
         default: "1"
         type: string
       keep_orig_audio:
-        description: "Original audio mix rakhe? (0 = band, 1 = chalu)"
+        description: "BGM/SFX mix rakhe? (1 = haan, 0 = nahi)"
         required: false
-        default: "0"
+        default: "1"
         type: choice
         options:
-          - "0"
           - "1"
+          - "0"
+      use_separator:
+        description: "Chinese vocal separator (Demucs) chalaye? (1 = haan, 0 = nahi)"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "0"
 
 jobs:
   dub_and_upload:
@@ -46,17 +54,17 @@ jobs:
       - name: Install system dependencies (FFmpeg)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1 fonts-dejavu-core
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install --no-cache-dir edge-tts gdown requests pillow google-auth google-auth-oauthlib google-api-python-client faster-whisper deep-translator
+          pip install --no-cache-dir edge-tts gdown requests pillow google-auth google-auth-oauthlib google-api-python-client faster-whisper deep-translator demucs soundfile
 
-      - name: Verify script & translator imports
+      - name: Verify script & separator imports
         run: |
           python -m py_compile story_test_bot.py
-          python -c "import deep_translator, edge_tts, faster_whisper; print('DEPS_OK')"
+          python -c "import deep_translator, edge_tts, faster_whisper, demucs; print('DEPS_OK')"
 
       - name: Run Dubbing & Upload Bot
         env:
@@ -68,8 +76,10 @@ jobs:
           LANGUAGE: ${{ github.event.inputs.language }}
           START_PART: ${{ github.event.inputs.start_part }}
           KEEP_ORIG_AUDIO: ${{ github.event.inputs.keep_orig_audio }}
-          BG_VOLUME: "0.0"
-          SKIP_UNTRANSLATED_TTS: "1"
+          USE_SEPARATOR: ${{ github.event.inputs.use_separator }}
+          DEMUCS_MODEL: "htdemucs"
+          BG_VOLUME: "0.35"
+          SKIP_UNTRANSLATED_TTS: "0"
           WHISPER_MODEL: "base"
           PYTHONUNBUFFERED: "1"
         run: |
