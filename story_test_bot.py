@@ -6,6 +6,7 @@ import time
 import base64
 import shutil
 import asyncio
+import traceback
 import subprocess
 import requests
 
@@ -56,7 +57,7 @@ VOICE = VOICE_MAP.get(TARGET_LANG, "en-US-ChristopherNeural")
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
-    "gemini-3.6-flash",
+    "gemini-2.5-flash-lite",
 ]
 
 # Retry & Quota Cooldown Config
@@ -82,6 +83,30 @@ FIXED_OUTRO_VOICE = (
     "Thanks for watching. Like, subscribe, and leave a comment "
     "with any improvements."
 )
+
+
+def save_failure_diagnostics(stage, exc):
+    """Save sanitized error details for artifact upload and agent/PR review."""
+    os.makedirs(WORK_DIR, exist_ok=True)
+    tb = traceback.format_exc()
+    report = {
+        "stage": stage,
+        "target_lang": TARGET_LANG,
+        "start_part": START_PART,
+        "gemini_last_error": GEMINI_LAST_ERROR,
+        "error": str(exc),
+        "traceback_tail": tb[-3500:],
+    }
+    report_path = os.path.join(WORK_DIR, "failure_report.json")
+    summary_path = os.path.join(WORK_DIR, "failure_summary.txt")
+    with open(report_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+    with open(summary_path, "w", encoding="utf-8") as f:
+        f.write(f"Stage: {stage}\n")
+        f.write(f"Part: {START_PART} | Lang: {TARGET_LANG}\n")
+        f.write(f"Gemini Last Error: {GEMINI_LAST_ERROR or 'none'}\n")
+        f.write(f"Error: {exc}\n\n")
+        f.write(tb[-2500:])
 
 
 def run_cmd(cmd):
@@ -186,12 +211,13 @@ def call_gemini_rest(parts, timeout=180):
     any_429 = False
 
     for model in GEMINI_MODELS:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
         payload = {"contents": [{"parts": parts}]}
 
         for attempt in range(MAX_RETRIES_PER_MODEL + 1):
             try:
-                r = requests.post(url, json=payload, timeout=timeout)
+                r = requests.post(url, headers=headers, json=payload, timeout=timeout)
                 if r.status_code == 200:
                     data = r.json()
                     cands = data.get("candidates", [])
@@ -665,7 +691,8 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
     concat_txt = os.path.join(temp_dir, "timeline.txt")
     with open(concat_txt, "w", encoding="utf-8") as f:
         for wp in timeline_files:
-            f.write(f"file '{os.path.abspath(wp)}'\n")
+            safe_p = os.path.abspath(wp).replace("'", "'\\''")
+            f.write(f"file '{safe_p}'\n")
     run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c", "copy", out_wav])
 
 
@@ -930,32 +957,42 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
 
 
 def main():
-    if not INPUT_URL:
-        raise RuntimeError("INPUT Google Drive URL is missing.")
-    if os.path.exists(WORK_DIR):
-        shutil.rmtree(WORK_DIR)
-    os.makedirs(WORK_DIR, exist_ok=True)
+    stage = "init"
+    try:
+        if not INPUT_URL:
+            raise RuntimeError("INPUT Google Drive URL is missing.")
+        if os.path.exists(WORK_DIR):
+            shutil.rmtree(WORK_DIR)
+        os.makedirs(WORK_DIR, exist_ok=True)
 
-    raw_video = os.path.join(WORK_DIR, "input_video.mp4")
-    download_video(INPUT_URL, raw_video)
+        stage = "download"
+        raw_video = os.path.join(WORK_DIR, "input_video.mp4")
+        download_video(INPUT_URL, raw_video)
 
-    total_dur = get_duration(raw_video)
-    num_parts = max(1, math.ceil(total_dur / PART_SEC))
-    if START_PART > num_parts:
-        raise RuntimeError(f"START_PART={START_PART} exceeds total parts ({num_parts}).")
+        stage = "parts_setup"
+        total_dur = get_duration(raw_video)
+        num_parts = max(1, math.ceil(total_dur / PART_SEC))
+        if START_PART > num_parts:
+            raise RuntimeError(f"START_PART={START_PART} exceeds total parts ({num_parts}).")
 
-    end_part = min(num_parts, START_PART + MAX_PARTS_PER_RUN - 1)
-    youtube = get_youtube_client()
+        end_part = min(num_parts, START_PART + MAX_PARTS_PER_RUN - 1)
+        stage = "youtube_auth"
+        youtube = get_youtube_client()
 
-    for p in range(START_PART - 1, end_part):
-        part_mp4 = os.path.join(WORK_DIR, f"src_part_{p+1}.mp4")
-        start_s = p * PART_SEC
-        dur_s = min(PART_SEC, total_dur - start_s)
-        run_cmd(["ffmpeg", "-y", "-ss", str(start_s), "-t", str(dur_s), "-i", raw_video, "-c", "copy", part_mp4])
-        process_one_part(part_mp4, p + 1, num_parts, youtube)
-        if os.path.exists(part_mp4):
-            os.remove(part_mp4)
+        for p in range(START_PART - 1, end_part):
+            stage = f"part_{p+1}"
+            part_mp4 = os.path.join(WORK_DIR, f"src_part_{p+1}.mp4")
+            start_s = p * PART_SEC
+            dur_s = min(PART_SEC, total_dur - start_s)
+            run_cmd(["ffmpeg", "-y", "-ss", str(start_s), "-t", str(dur_s), "-i", raw_video, "-c", "copy", part_mp4])
+            process_one_part(part_mp4, p + 1, num_parts, youtube)
+            if os.path.exists(part_mp4):
+                os.remove(part_mp4)
+    except Exception as e:
+        save_failure_diagnostics(stage, e)
+        raise
 
 
 if __name__ == "__main__":
     main()
+
