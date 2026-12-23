@@ -42,9 +42,10 @@ MAX_PARTS_PER_RUN = 1  # Har run mein 1 part (6 ghante ke andar 100% safe finish
 PART_SEC = 3600        # 1 hour per part
 MAX_ATEMPO = 1.55      # Natural speech speed-up cap (timing preserved)
 KEEP_ORIG_AUDIO = os.environ.get("KEEP_ORIG_AUDIO", "1").strip() == "1"
-USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "1").strip() == "1"
+USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "0").strip() == "1"
 DEMUCS_MODEL = os.environ.get("DEMUCS_MODEL", "htdemucs").strip()
-BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.35" if KEEP_ORIG_AUDIO else "0.0"))
+BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.25" if KEEP_ORIG_AUDIO else "0.0"))
+DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.6"))
 SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "0").strip() == "1"
 WORK_DIR = "work_dub"
 OUTPUT_DIR = os.path.join(WORK_DIR, "output")
@@ -766,7 +767,7 @@ async def tts_one(text, out_mp3):
     for attempt in range(3):
         try:
             await edge_tts.Communicate(clean, VOICE).save(out_mp3)
-            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 500:
+            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 300:
                 return True
         except Exception as e:
             print(f"[TTS Warning] attempt {attempt+1}/3: {e}")
@@ -780,7 +781,11 @@ async def tts_one(text, out_mp3):
 
 
 def make_silence(target_dur, out_wav):
-    run_cmd(["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", f"{max(target_dur, 0.05):.3f}", out_wav])
+    run_cmd([
+        "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+        "-t", f"{max(target_dur, 0.05):.3f}",
+        "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", out_wav
+    ])
 
 
 def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
@@ -793,7 +798,7 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
     for j, seg in enumerate(segments):
         start_t = max(cursor, float(seg["start"]))
         end_t = min(float(seg["end"]), total_dur)
-        if start_t >= total_dur - 0.1 or end_t <= start_t + 0.15:
+        if start_t >= total_dur - 0.05 or end_t <= start_t + 0.08:
             continue
 
         if start_t - cursor > 0.02:
@@ -807,10 +812,14 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
         ok = asyncio.run(tts_one(seg.get("text", ""), raw_mp3))
         if ok and os.path.exists(raw_mp3):
             tts_dur = get_duration(raw_mp3)
-            if tts_dur > 0.1:
+            if tts_dur > 0.08:
                 ratio = tts_dur / slot_dur
                 af = f"atempo={min(ratio, MAX_ATEMPO):.4f},apad=whole_dur={slot_dur:.3f}" if ratio > 1.0 else f"apad=whole_dur={slot_dur:.3f}"
-                run_cmd(["ffmpeg", "-y", "-i", raw_mp3, "-af", af, "-t", f"{slot_dur:.3f}", "-ar", "24000", "-ac", "1", fitted_wav])
+                run_cmd([
+                    "ffmpeg", "-y", "-i", raw_mp3, "-af", af,
+                    "-t", f"{slot_dur:.3f}",
+                    "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", fitted_wav
+                ])
                 timeline_files.append(fitted_wav)
             else:
                 make_silence(slot_dur, fitted_wav)
@@ -831,7 +840,7 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
         for wp in timeline_files:
             safe_p = os.path.abspath(wp).replace("'", "'\\''")
             f.write(f"file '{safe_p}'\n")
-    run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c", "copy", out_wav])
+    run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c:a", "pcm_s16le", out_wav])
 
 
 def build_fixed_blue_background(width, height, out_png):
@@ -1072,7 +1081,9 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
             "-i", merged_audio,
             "-i", part_mp4,
             "-filter_complex",
-            f"[0:a]volume={BG_VOLUME}[bg];[1:a]volume=1.0[dub];[bg][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]",
+            f"[0:a]aresample=44100,aformat=channel_layouts=stereo,volume={BG_VOLUME}[bg];"
+            f"[1:a]aresample=44100,aformat=channel_layouts=stereo,volume={DUB_VOLUME}[dub];"
+            f"[bg][dub]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[outa]",
             "-map", "2:v:0",
             "-map", "[outa]",
             "-c:v", "copy",
