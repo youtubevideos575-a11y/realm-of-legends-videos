@@ -23,6 +23,14 @@ on:
         required: false
         default: "1"
         type: string
+      upload_youtube:
+        description: "YouTube auto-upload try karna hai? (0 = sirf artifact download, 1 = try)"
+        required: false
+        default: "0"
+        type: choice
+        options:
+          - "0"
+          - "1"
 
 jobs:
   dub_and_upload:
@@ -61,6 +69,7 @@ jobs:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
+          UPLOAD_TO_YOUTUBE: ${{ github.event.inputs.upload_youtube }}
           INPUT: ${{ github.event.inputs.input }}
           LANGUAGE: ${{ github.event.inputs.language }}
           START_PART: ${{ github.event.inputs.start_part }}
@@ -74,6 +83,16 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           python story_test_bot.py
+
+      - name: Upload dubbed video & thumbnail artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dubbed-output-part-${{ github.event.inputs.start_part }}-${{ github.run_id }}
+          path: |
+            work_dub/output/*
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload failure diagnostics artifact
         if: failure()
