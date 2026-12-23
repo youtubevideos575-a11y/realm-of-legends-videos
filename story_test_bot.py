@@ -27,6 +27,8 @@ except Exception:
 
 # ================= CONFIG =================
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
 TOKEN_JSON_2 = os.environ.get("TOKEN_JSON_2", "").strip()
@@ -55,16 +57,18 @@ VOICE_MAP = {
 VOICE = VOICE_MAP.get(TARGET_LANG, "en-US-ChristopherNeural")
 
 GEMINI_MODELS = [
+    "gemini-2.5-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
-    "gemini-2.5-flash-lite",
 ]
 
-# Retry & Quota Cooldown Config
-MAX_RETRIES_PER_MODEL = 2   # 1st try + max 2 retries per model
-TRANSLATE_BATCH_SIZE = 16   # Smaller batches reduce 429 spikes
+# Retry & Circuit-Breaker Config
+MAX_RETRIES_PER_MODEL = 1
+TRANSLATE_BATCH_SIZE = 16
 TRANSLATE_LINE_RETRIES = max(1, min(3, int(os.environ.get("TRANSLATE_LINE_RETRIES", "2"))))
 GEMINI_COOLDOWN_UNTIL = 0.0
+GEMINI_CONSECUTIVE_429 = 0
+GEMINI_CIRCUIT_OPEN = False
 GEMINI_LAST_ERROR = ""
 TRANSLATION_CACHE = {}
 FALLBACK_ERROR_LOGGED = False
@@ -94,6 +98,7 @@ def save_failure_diagnostics(stage, exc):
         "target_lang": TARGET_LANG,
         "start_part": START_PART,
         "gemini_last_error": GEMINI_LAST_ERROR,
+        "gemini_circuit_open": GEMINI_CIRCUIT_OPEN,
         "error": str(exc),
         "traceback_tail": tb[-3500:],
     }
@@ -104,6 +109,7 @@ def save_failure_diagnostics(stage, exc):
     with open(summary_path, "w", encoding="utf-8") as f:
         f.write(f"Stage: {stage}\n")
         f.write(f"Part: {START_PART} | Lang: {TARGET_LANG}\n")
+        f.write(f"Gemini Circuit Open: {GEMINI_CIRCUIT_OPEN}\n")
         f.write(f"Gemini Last Error: {GEMINI_LAST_ERROR or 'none'}\n")
         f.write(f"Error: {exc}\n\n")
         f.write(tb[-2500:])
@@ -198,19 +204,21 @@ def download_video(url, out_path):
 
 
 def gemini_available():
-    return bool(GEMINI_API_KEY) and time.time() >= GEMINI_COOLDOWN_UNTIL
+    return bool(GEMINI_API_KEY) and (not GEMINI_CIRCUIT_OPEN) and time.time() >= GEMINI_COOLDOWN_UNTIL
 
 
-def call_gemini_rest(parts, timeout=180):
-    global GEMINI_COOLDOWN_UNTIL, GEMINI_LAST_ERROR
+def call_gemini_rest(parts, timeout=120):
+    global GEMINI_COOLDOWN_UNTIL, GEMINI_CONSECUTIVE_429, GEMINI_CIRCUIT_OPEN, GEMINI_LAST_ERROR
 
     if not gemini_available():
         return ""
 
     last_err = ""
-    any_429 = False
+    hit_429_this_call = False
 
     for model in GEMINI_MODELS:
+        if GEMINI_CIRCUIT_OPEN:
+            break
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
         payload = {"contents": [{"parts": parts}]}
@@ -219,6 +227,7 @@ def call_gemini_rest(parts, timeout=180):
             try:
                 r = requests.post(url, headers=headers, json=payload, timeout=timeout)
                 if r.status_code == 200:
+                    GEMINI_CONSECUTIVE_429 = 0
                     data = r.json()
                     cands = data.get("candidates", [])
                     if not cands:
@@ -227,20 +236,27 @@ def call_gemini_rest(parts, timeout=180):
                     return resp_parts[0].get("text", "") if resp_parts else ""
 
                 if r.status_code == 429:
-                    any_429 = True
+                    hit_429_this_call = True
                     last_err = f"{model} HTTP 429"
+                    GEMINI_CONSECUTIVE_429 += 1
+                    if GEMINI_CONSECUTIVE_429 >= 5:
+                        GEMINI_CIRCUIT_OPEN = True
+                        GEMINI_LAST_ERROR = last_err
+                        print("[Gemini Circuit Open] Repeated 429; switching to backup AI chain.")
+                        return ""
                     if attempt < MAX_RETRIES_PER_MODEL:
-                        wait_sec = 3 * (attempt + 1)
-                        print(f"[429] {model} retry {attempt + 1}/{MAX_RETRIES_PER_MODEL}, sleeping {wait_sec}s...")
-                        time.sleep(wait_sec)
+                        time.sleep(2)
                         continue
-                    print(f"[429 STOP] {model} hit max {MAX_RETRIES_PER_MODEL} retries; switching model.")
+                    break
+
+                if r.status_code in (404, 400):
+                    last_err = f"{model} HTTP {r.status_code}"
                     break
 
                 if r.status_code in (500, 502, 503, 504):
                     last_err = f"{model} HTTP {r.status_code}"
                     if attempt < MAX_RETRIES_PER_MODEL:
-                        time.sleep(2 * (attempt + 1))
+                        time.sleep(2)
                         continue
                     break
 
@@ -254,12 +270,66 @@ def call_gemini_rest(parts, timeout=180):
                 break
 
     GEMINI_LAST_ERROR = last_err
-    if any_429:
-        GEMINI_COOLDOWN_UNTIL = time.time() + 45.0
-        print(f"[Gemini Cooldown] 429 across models ({last_err}). Pausing Gemini for 45s.")
-    else:
-        print(f"[Gemini Warning] All models failed ({last_err}).")
+    if hit_429_this_call and not GEMINI_CIRCUIT_OPEN:
+        GEMINI_COOLDOWN_UNTIL = time.time() + 15.0
     return ""
+
+
+def _parse_json_id_map(raw_text):
+    if not raw_text:
+        return {}
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.IGNORECASE).strip()
+    parsed = None
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        m = re.search(r"\[.*\]", cleaned, flags=re.DOTALL)
+        if m:
+            try:
+                parsed = json.loads(m.group(0))
+            except Exception:
+                return {}
+    out = {}
+    if isinstance(parsed, list):
+        for row in parsed:
+            if isinstance(row, dict) and "id" in row and "text" in row:
+                out[int(row["id"])] = str(row["text"]).strip()
+    return out
+
+
+def _call_openai_compat(url, api_key, model, prompt, timeout=60):
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "temperature": 0.2,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    if r.status_code != 200:
+        raise RuntimeError(f"{model} HTTP {r.status_code}")
+    data = r.json()
+    choices = data.get("choices", [])
+    if not choices:
+        return ""
+    return (choices[0].get("message", {}).get("content") or "").strip()
+
+
+def _call_cloudflare_ai(prompt, timeout=60):
+    if not (CF_ACCOUNT_ID and CF_API_TOKEN):
+        return ""
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/meta/llama-3.1-8b-instruct"
+    headers = {
+        "Authorization": f"Bearer {CF_API_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    r = requests.post(url, headers=headers, json={"prompt": prompt}, timeout=timeout)
+    if r.status_code != 200:
+        raise RuntimeError(f"CF AI HTTP {r.status_code}")
+    res = r.json().get("result", {})
+    return (res.get("response") or "").strip()
 
 
 def translate_fallback_line(src_text):
@@ -275,7 +345,7 @@ def translate_fallback_line(src_text):
     last_err = ""
 
     if GoogleTranslator is not None:
-        for src_lang in ("zh-CN", "auto"):
+        for src_lang in ("auto", "zh-CN"):
             for attempt in range(TRANSLATE_LINE_RETRIES):
                 try:
                     out = GoogleTranslator(source=src_lang, target=target).translate(txt)
@@ -285,7 +355,7 @@ def translate_fallback_line(src_text):
                         return res
                 except Exception as e:
                     last_err = f"GoogleTranslator({src_lang}): {e}"
-                    time.sleep(0.8 * (attempt + 1))
+                    time.sleep(0.6 * (attempt + 1))
     else:
         last_err = "deep-translator not installed"
 
@@ -299,7 +369,7 @@ def translate_fallback_line(src_text):
                     return res
             except Exception as e:
                 last_err = f"MyMemoryTranslator: {e}"
-                time.sleep(1.0 * (attempt + 1))
+                time.sleep(0.8 * (attempt + 1))
 
     if not FALLBACK_ERROR_LOGGED:
         print(f"[Backup Translator Error] {last_err}")
@@ -308,24 +378,72 @@ def translate_fallback_line(src_text):
 
 
 def translate_single_line_with_retry(src_text, dur):
-    """Batch mein chhooti line ke liye 1-2 baar Gemini retry, fir backup translator."""
     if src_text in TRANSLATION_CACHE:
         return TRANSLATION_CACHE[src_text], "cache"
 
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
+    prompt = (
+        f"Translate this dialogue into one short, natural {lang_name} dub line "
+        f"(fits in {dur:.1f}s). Return ONLY the translated line:\n{src_text}"
+    )
+
     if gemini_available():
         for retry_idx in range(1, TRANSLATE_LINE_RETRIES + 1):
-            prompt = (
-                f"Translate this dialogue into one short, natural {lang_name} dub line "
-                f"(fits in {dur:.1f}s). Return ONLY the translated line:\n{src_text}"
-            )
-            raw = call_gemini_rest([{"text": prompt}], timeout=45).strip()
+            raw = call_gemini_rest([{"text": prompt}], timeout=40).strip()
             if raw:
                 line = raw.splitlines()[0].strip().strip('"').strip("'")
                 if line:
                     TRANSLATION_CACHE[src_text] = line
                     return line, "gemini"
-            time.sleep(0.8 * retry_idx)
+            if GEMINI_CIRCUIT_OPEN:
+                break
+            time.sleep(0.5 * retry_idx)
+
+    if GROQ_API_KEY:
+        for attempt in range(2):
+            try:
+                raw = _call_openai_compat(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    GROQ_API_KEY,
+                    "llama-3.3-70b-versatile",
+                    prompt,
+                )
+                if raw:
+                    line = raw.splitlines()[0].strip().strip('"').strip("'")
+                    if line:
+                        TRANSLATION_CACHE[src_text] = line
+                        return line, "groq"
+            except Exception:
+                time.sleep(0.8 * (attempt + 1))
+
+    if OPENROUTER_API_KEY:
+        for attempt in range(2):
+            try:
+                raw = _call_openai_compat(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    OPENROUTER_API_KEY,
+                    "meta-llama/llama-3.3-70b-instruct:free",
+                    prompt,
+                )
+                if raw:
+                    line = raw.splitlines()[0].strip().strip('"').strip("'")
+                    if line:
+                        TRANSLATION_CACHE[src_text] = line
+                        return line, "openrouter"
+            except Exception:
+                time.sleep(0.8 * (attempt + 1))
+
+    if CF_ACCOUNT_ID and CF_API_TOKEN:
+        for attempt in range(2):
+            try:
+                raw = _call_cloudflare_ai(prompt)
+                if raw:
+                    line = raw.splitlines()[0].strip().strip('"').strip("'")
+                    if line:
+                        TRANSLATION_CACHE[src_text] = line
+                        return line, "cloudflare"
+            except Exception:
+                time.sleep(0.8 * (attempt + 1))
 
     fb = translate_fallback_line(src_text)
     if fb:
@@ -362,9 +480,7 @@ def transcribe_with_whisper(audio_wav):
     return results
 
 
-def translate_batch_with_gemini(batch_segments):
-    if not gemini_available():
-        return {}
+def translate_batch_multi_ai(batch_segments):
     lang_name = "English" if TARGET_LANG == "en" else "Hindi"
     items = [
         {"id": i, "dur": round(max(0.4, s["end"] - s["start"]), 2), "text": s["src_text"]}
@@ -377,31 +493,52 @@ Input JSON:
 Return STRICT JSON array ONLY with the SAME "id" values:
 [{{"id": 0, "text": "Short line"}}]
 """
-    raw = call_gemini_rest([{"text": prompt}], timeout=120).strip()
-    mapping = {}
-    if raw:
-        raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
-        parsed = None
-        try:
-            parsed = json.loads(raw)
-        except Exception:
-            m = re.search(r"\[.*\]", raw, flags=re.DOTALL)
-            if m:
-                try:
-                    parsed = json.loads(m.group(0))
-                except Exception:
-                    pass
-        if isinstance(parsed, list):
-            for row in parsed:
-                if isinstance(row, dict) and "id" in row and "text" in row:
-                    mapping[int(row["id"])] = str(row["text"]).strip()
-    return mapping
+
+    providers = []
+    if gemini_available():
+        providers.append(("gemini", lambda: call_gemini_rest([{"text": prompt}], timeout=90)))
+    if GROQ_API_KEY:
+        providers.append((
+            "groq",
+            lambda: _call_openai_compat(
+                "https://api.groq.com/openai/v1/chat/completions",
+                GROQ_API_KEY,
+                "llama-3.3-70b-versatile",
+                prompt,
+            ),
+        ))
+    if OPENROUTER_API_KEY:
+        providers.append((
+            "openrouter",
+            lambda: _call_openai_compat(
+                "https://openrouter.ai/api/v1/chat/completions",
+                OPENROUTER_API_KEY,
+                "meta-llama/llama-3.3-70b-instruct:free",
+                prompt,
+            ),
+        ))
+    if CF_ACCOUNT_ID and CF_API_TOKEN:
+        providers.append(("cloudflare", lambda: _call_cloudflare_ai(prompt)))
+
+    for name, fn in providers:
+        for attempt in range(2):
+            try:
+                raw = fn()
+                mapping = _parse_json_id_map(raw)
+                if mapping:
+                    print(f"[Translate OK] {name} ({len(mapping)}/{len(batch_segments)} lines)")
+                    return mapping, name
+            except Exception as e:
+                print(f"[Translate {name} try {attempt+1}/2] {e}")
+                time.sleep(1.5 * (attempt + 1))
+
+    return {}, "none"
 
 
 def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
     translated = []
     total = len(segments)
-    gemini_count = 0
+    ai_count = 0
     fallback_count = 0
     raw_kept = 0
 
@@ -410,11 +547,10 @@ def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
         uncached = [s for s in batch if s["src_text"] not in TRANSLATION_CACHE]
 
         mapping = {}
-        if uncached and gemini_available():
-            print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via Gemini...")
-            mapping = translate_batch_with_gemini(batch)
-        elif uncached:
-            print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via Backup Translator...")
+        provider_used = "cache"
+        if uncached:
+            print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via Multi-AI chain...")
+            mapping, provider_used = translate_batch_multi_ai(batch)
 
         for local_i, seg in enumerate(batch):
             src = (seg.get("src_text") or "").strip()
@@ -429,13 +565,13 @@ def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
             out_text = mapping.get(local_i, "").strip()
             if out_text:
                 TRANSLATION_CACHE[src] = out_text
-                gemini_count += 1
+                ai_count += 1
             else:
                 dur = max(0.4, float(seg["end"]) - float(seg["start"]))
                 retried_text, source = translate_single_line_with_retry(src, dur)
-                if source == "gemini":
+                if source in ("gemini", "groq", "openrouter", "cloudflare", "cache"):
                     out_text = retried_text
-                    gemini_count += 1
+                    ai_count += 1
                 elif source == "backup":
                     out_text = retried_text
                     fallback_count += 1
@@ -445,18 +581,18 @@ def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
 
             translated.append({"start": seg["start"], "end": seg["end"], "text": out_text})
 
-        if gemini_available():
-            time.sleep(0.5)
+        if provider_used == "gemini" and gemini_available():
+            time.sleep(0.4)
 
     print(
         f"Translated {len(translated)}/{total} lines "
-        f"(Gemini: {gemini_count}, Backup: {fallback_count}, Raw kept: {raw_kept})."
+        f"(Multi-AI: {ai_count}, Backup: {fallback_count}, Raw kept: {raw_kept})."
     )
 
     if total > 0 and raw_kept > total * 0.5:
         raise RuntimeError(
             f"Translation failed for most lines (Raw kept: {raw_kept}/{total}). "
-            f"Check deep-translator install / network before uploading."
+            f"Check GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY / network before uploading."
         )
     return translated
 
