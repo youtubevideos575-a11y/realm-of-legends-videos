@@ -1,5 +1,8 @@
 name: Auto English Dub Video & Upload
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
     inputs:
@@ -69,4 +72,15 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           python story_test_bot.py
+
+      - name: Upload failure diagnostics artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dub-failure-logs-${{ github.run_id }}
+          path: |
+            work_dub/failure_report.json
+            work_dub/failure_summary.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
