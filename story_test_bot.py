@@ -32,6 +32,7 @@ OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
 TOKEN_JSON_2 = os.environ.get("TOKEN_JSON_2", "").strip()
+UPLOAD_TO_YOUTUBE = os.environ.get("UPLOAD_TO_YOUTUBE", "1").strip() == "1"
 INPUT_URL = os.environ.get("INPUT", "").strip()
 TARGET_LANG = os.environ.get("LANGUAGE", "en").strip().lower()
 
@@ -46,6 +47,7 @@ DEMUCS_MODEL = os.environ.get("DEMUCS_MODEL", "htdemucs").strip()
 BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.35" if KEEP_ORIG_AUDIO else "0.0"))
 SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "0").strip() == "1"
 WORK_DIR = "work_dub"
+OUTPUT_DIR = os.path.join(WORK_DIR, "output")
 
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "base").strip()
 WHISPER_MODEL = None
@@ -971,54 +973,64 @@ def attach_intro_outro(main_mp4, part_num, total_parts, work_dir, out_final_mp4)
 
 def get_youtube_client():
     if not TOKEN_JSON_2:
-        raise RuntimeError("TOKEN_JSON_2 secret is missing.")
-    creds = Credentials.from_authorized_user_info(json.loads(TOKEN_JSON_2))
-    if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-    return build("youtube", "v3", credentials=creds)
+        return None
+    try:
+        creds = Credentials.from_authorized_user_info(json.loads(TOKEN_JSON_2))
+        if creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        return build("youtube", "v3", credentials=creds)
+    except Exception as e:
+        print(f"[YouTube Auth Skipped] Token invalid/expired ({e}). Video will still be saved in GitHub Artifacts.")
+        return None
 
 
 def upload_to_youtube(youtube, video_path, thumb_path, meta):
-    lang_code = "en" if TARGET_LANG == "en" else "hi"
-    body = {
-        "snippet": {
-            "title": meta["title"][:98],
-            "description": meta["description"][:4900],
-            "tags": meta.get("tags", [])[:20],
-            "categoryId": "24",
-            "defaultLanguage": lang_code,
-            "defaultAudioLanguage": lang_code,
-        },
-        "status": {
-            "privacyStatus": "private",
-            "embeddable": True,
-            "publicStatsViewable": True,
-            "selfDeclaredMadeForKids": False,
-            "containsSyntheticMedia": True,
-        },
-    }
-    media = MediaFileUpload(video_path, chunksize=5 * 1024 * 1024, resumable=True)
-    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    resp, retry = None, 0
-    while resp is None:
-        try:
-            status, resp = req.next_chunk()
-            if status:
-                print(f"Upload progress: {int(status.progress() * 100)}%")
-                retry = 0
-        except Exception as e:
-            retry += 1
-            if retry > 5:
-                raise RuntimeError(f"Upload failed after 5 retries: {e}")
-            time.sleep(10 * retry)
-    vid_id = resp["id"]
-    print(f"Uploaded video ID: https://youtu.be/{vid_id}")
-    if os.path.exists(thumb_path):
-        try:
-            youtube.thumbnails().set(videoId=vid_id, media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg")).execute()
-            print("High-CTR Thumbnail uploaded successfully!")
-        except Exception as e:
-            print(f"[Thumbnail Warning] {e}")
+    if youtube is None:
+        print("[YouTube Upload Skipped] Download dubbed MP4 & thumbnail from GitHub Artifacts.")
+        return
+    try:
+        lang_code = "en" if TARGET_LANG == "en" else "hi"
+        body = {
+            "snippet": {
+                "title": meta["title"][:98],
+                "description": meta["description"][:4900],
+                "tags": meta.get("tags", [])[:20],
+                "categoryId": "24",
+                "defaultLanguage": lang_code,
+                "defaultAudioLanguage": lang_code,
+            },
+            "status": {
+                "privacyStatus": "private",
+                "embeddable": True,
+                "publicStatsViewable": True,
+                "selfDeclaredMadeForKids": False,
+                "containsSyntheticMedia": True,
+            },
+        }
+        media = MediaFileUpload(video_path, chunksize=5 * 1024 * 1024, resumable=True)
+        req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+        resp, retry = None, 0
+        while resp is None:
+            try:
+                status, resp = req.next_chunk()
+                if status:
+                    print(f"Upload progress: {int(status.progress() * 100)}%")
+                    retry = 0
+            except Exception as e:
+                retry += 1
+                if retry > 5:
+                    raise RuntimeError(f"Upload failed after 5 retries: {e}")
+                time.sleep(10 * retry)
+        vid_id = resp["id"]
+        print(f"Uploaded video ID: https://youtu.be/{vid_id}")
+        if os.path.exists(thumb_path):
+            try:
+                youtube.thumbnails().set(videoId=vid_id, media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg")).execute()
+                print("High-CTR Thumbnail uploaded successfully!")
+            except Exception as e:
+                print(f"[Thumbnail Warning] {e}")
+    except Exception as e:
+        print(f"[YouTube Upload Failed - Non-Fatal] {e}. Download dubbed files from GitHub Artifacts.")
 
 
 def process_one_part(part_mp4, part_num, total_parts, youtube):
@@ -1026,6 +1038,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     part_dir = os.path.join(WORK_DIR, f"part_{part_num}")
     temp_dir = os.path.join(part_dir, "tmp_segs")
     os.makedirs(temp_dir, exist_ok=True)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
     total_dur = get_duration(part_mp4)
     print(f"=== START PART {part_num}/{total_parts} ({total_dur/60:.1f} min) ===")
 
@@ -1088,6 +1101,17 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     meta = generate_metadata_with_gemini(part_num, total_parts, sample_script, chapters_text)
     thumb_jpg = os.path.join(part_dir, f"thumb_{part_num}.jpg")
     make_thumbnail(main_dub_mp4, meta.get("hook", "GOD AWAKENED"), meta.get("thumb_prompt", ""), thumb_jpg)
+
+    saved_mp4 = os.path.join(OUTPUT_DIR, f"dubbed_{TARGET_LANG}_part_{part_num}.mp4")
+    saved_jpg = os.path.join(OUTPUT_DIR, f"thumb_{TARGET_LANG}_part_{part_num}.jpg")
+    saved_meta = os.path.join(OUTPUT_DIR, f"metadata_{TARGET_LANG}_part_{part_num}.json")
+    shutil.copy2(final_mp4, saved_mp4)
+    if os.path.exists(thumb_jpg):
+        shutil.copy2(thumb_jpg, saved_jpg)
+    with open(saved_meta, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    print(f"Saved dubbed output for GitHub Artifacts: {saved_mp4}")
+
     upload_to_youtube(youtube, final_mp4, thumb_jpg, meta)
     print(f"=== FINISHED PART {part_num} IN {(time.time() - t_start)/60:.1f} MIN ===")
 
@@ -1100,6 +1124,7 @@ def main():
         if os.path.exists(WORK_DIR):
             shutil.rmtree(WORK_DIR)
         os.makedirs(WORK_DIR, exist_ok=True)
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
 
         stage = "download"
         raw_video = os.path.join(WORK_DIR, "input_video.mp4")
@@ -1113,7 +1138,7 @@ def main():
 
         end_part = min(num_parts, START_PART + MAX_PARTS_PER_RUN - 1)
         stage = "youtube_auth"
-        youtube = get_youtube_client()
+        youtube = get_youtube_client() if UPLOAD_TO_YOUTUBE else None
 
         for p in range(START_PART - 1, end_part):
             stage = f"part_{p+1}"
