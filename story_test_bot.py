@@ -43,9 +43,10 @@ PART_SEC = 3600        # 1 hour per part
 MAX_ATEMPO = 1.55      # Natural speech speed-up cap (timing preserved)
 KEEP_ORIG_AUDIO = os.environ.get("KEEP_ORIG_AUDIO", "1").strip() == "1"
 USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "0").strip() == "1"
+USE_AUTO_DUCKING = os.environ.get("USE_AUTO_DUCKING", "1").strip() == "1"
 DEMUCS_MODEL = os.environ.get("DEMUCS_MODEL", "htdemucs").strip()
-BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.18" if KEEP_ORIG_AUDIO else "0.0"))
-DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.8"))
+BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.28" if KEEP_ORIG_AUDIO else "0.0"))
+DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.9"))
 SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "0").strip() == "1"
 WORK_DIR = "work_dub"
 OUTPUT_DIR = os.path.join(WORK_DIR, "output")
@@ -140,6 +141,30 @@ def get_duration(file_path):
         file_path
     ]
     return float(run_cmd(cmd).strip())
+
+
+def has_audible_audio(file_path, min_mean_db=-55.0):
+    """Per-line verification: checks if audio file actually has sound (not silent)."""
+    if not os.path.exists(file_path) or os.path.getsize(file_path) < 300:
+        return False
+    res = subprocess.run(
+        [
+            "ffmpeg", "-i", file_path,
+            "-af", "volumedetect",
+            "-vn", "-sn", "-dn",
+            "-f", "null", os.devnull,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    m = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", res.stderr)
+    if not m:
+        return False
+    mean_db = float(m.group(1))
+    return mean_db > min_mean_db
 
 
 def separate_instrumental_audio(part_mp4, part_dir):
@@ -561,7 +586,7 @@ def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
 
             if src in TRANSLATION_CACHE:
                 out_text = TRANSLATION_CACHE[src]
-                translated.append({"start": seg["start"], "end": seg["end"], "text": out_text})
+                translated.append({"start": seg["start"], "end": seg["end"], "src_text": src, "text": out_text})
                 continue
 
             out_text = mapping.get(local_i, "").strip()
@@ -581,7 +606,7 @@ def translate_all_segments(segments, batch_size=TRANSLATE_BATCH_SIZE):
                     raw_kept += 1
                     out_text = "" if SKIP_UNTRANSLATED_TTS else src
 
-            translated.append({"start": seg["start"], "end": seg["end"], "text": out_text})
+            translated.append({"start": seg["start"], "end": seg["end"], "src_text": src, "text": out_text})
 
         if provider_used == "gemini" and gemini_available():
             time.sleep(0.4)
@@ -766,16 +791,16 @@ async def tts_one(text, out_mp3):
     for attempt in range(5):
         try:
             await edge_tts.Communicate(clean, VOICE).save(out_mp3)
-            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 300:
+            if has_audible_audio(out_mp3):
                 return True
         except Exception as e:
             print(f"[TTS Warning] attempt {attempt+1}/5: {e}")
-            if os.path.exists(out_mp3):
-                try:
-                    os.remove(out_mp3)
-                except OSError:
-                    pass
-            await asyncio.sleep(1.5 * (attempt + 1))
+        if os.path.exists(out_mp3):
+            try:
+                os.remove(out_mp3)
+            except OSError:
+                pass
+        await asyncio.sleep(1.2 * (attempt + 1))
     return False
 
 
@@ -814,7 +839,6 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
         if ok and os.path.exists(raw_mp3):
             tts_dur = get_duration(raw_mp3)
             if tts_dur > 0.08:
-                tts_ok_count += 1
                 ratio = tts_dur / slot_dur
                 af = f"atempo={min(ratio, MAX_ATEMPO):.4f},apad=whole_dur={slot_dur:.3f}" if ratio > 1.0 else f"apad=whole_dur={slot_dur:.3f}"
                 run_cmd([
@@ -822,7 +846,13 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
                     "-t", f"{slot_dur:.3f}",
                     "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", fitted_wav
                 ])
-                timeline_files.append(fitted_wav)
+                if has_audible_audio(fitted_wav):
+                    tts_ok_count += 1
+                    timeline_files.append(fitted_wav)
+                else:
+                    tts_fail_count += 1
+                    make_silence(slot_dur, fitted_wav)
+                    timeline_files.append(fitted_wav)
             else:
                 tts_fail_count += 1
                 make_silence(slot_dur, fitted_wav)
@@ -1064,6 +1094,13 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
         os.remove(full_orig_wav)
 
     translated_segs = translate_all_segments(raw_segs, batch_size=TRANSLATE_BATCH_SIZE)
+
+    # Save checkpoint script for easy inspection in GitHub Artifacts
+    script_path = os.path.join(OUTPUT_DIR, f"dubbed_script_{TARGET_LANG}_part_{part_num}.json")
+    with open(script_path, "w", encoding="utf-8") as f:
+        json.dump(translated_segs, f, ensure_ascii=False, indent=2)
+    print(f"Saved dubbed script checkpoint: {script_path}")
+
     sample_script = " ".join([s["text"] for s in translated_segs[:80] if s.get("text")])
     chapters_text = build_chapters(translated_segs, total_dur)
 
@@ -1081,14 +1118,25 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
 
     main_dub_mp4 = os.path.join(part_dir, f"main_part_{part_num}.mp4")
     if KEEP_ORIG_AUDIO and BG_VOLUME > 0:
+        if USE_AUTO_DUCKING:
+            print("Mixing audio with Level-3 Auto Ducking (sidechaincompress)...")
+            filter_complex = (
+                f"[0:a]aresample=44100,aformat=channel_layouts=stereo,volume={BG_VOLUME}[bg];"
+                f"[1:a]aresample=44100,aformat=channel_layouts=stereo,volume={DUB_VOLUME},asplit=2[dub_sc][dub_mix];"
+                f"[bg][dub_sc]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=350[bg_duck];"
+                f"[bg_duck][dub_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[outa]"
+            )
+        else:
+            filter_complex = (
+                f"[0:a]aresample=44100,aformat=channel_layouts=stereo,volume={BG_VOLUME}[bg];"
+                f"[1:a]aresample=44100,aformat=channel_layouts=stereo,volume={DUB_VOLUME}[dub];"
+                f"[bg][dub]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[outa]"
+            )
         run_cmd([
             "ffmpeg", "-y",
             "-i", bg_source,
             "-i", merged_audio,
-            "-filter_complex",
-            f"[0:a]aresample=44100,aformat=channel_layouts=stereo,volume={BG_VOLUME}[bg];"
-            f"[1:a]aresample=44100,aformat=channel_layouts=stereo,volume={DUB_VOLUME}[dub];"
-            f"[bg][dub]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[outa]",
+            "-filter_complex", filter_complex,
             "-map", "0:v:0",
             "-map", "[outa]",
             "-c:v", "copy",
@@ -1172,3 +1220,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
