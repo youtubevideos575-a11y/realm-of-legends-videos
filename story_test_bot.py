@@ -44,8 +44,8 @@ MAX_ATEMPO = 1.55      # Natural speech speed-up cap (timing preserved)
 KEEP_ORIG_AUDIO = os.environ.get("KEEP_ORIG_AUDIO", "1").strip() == "1"
 USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "0").strip() == "1"
 DEMUCS_MODEL = os.environ.get("DEMUCS_MODEL", "htdemucs").strip()
-BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.25" if KEEP_ORIG_AUDIO else "0.0"))
-DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.6"))
+BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.18" if KEEP_ORIG_AUDIO else "0.0"))
+DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.8"))
 SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "0").strip() == "1"
 WORK_DIR = "work_dub"
 OUTPUT_DIR = os.path.join(WORK_DIR, "output")
@@ -456,12 +456,11 @@ def translate_single_line_with_retry(src_text, dur):
 
 def transcribe_with_whisper(audio_wav):
     model = get_whisper_model()
-    print("Transcribing exact speech timestamps with faster-whisper (Fast + VAD ON)...")
+    print("Transcribing exact speech timestamps with faster-whisper (VAD OFF for full dialogue)...")
     segments, info = model.transcribe(
         audio_wav,
         beam_size=2,
-        vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=250),
+        vad_filter=False,
     )
     print(f"Detected language: {info.language} ({info.language_probability:.2f})")
     results = []
@@ -764,13 +763,13 @@ async def tts_one(text, out_mp3):
     clean = clean_tts_text(text)
     if not clean or len(clean) < 2:
         return False
-    for attempt in range(3):
+    for attempt in range(5):
         try:
             await edge_tts.Communicate(clean, VOICE).save(out_mp3)
             if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 300:
                 return True
         except Exception as e:
-            print(f"[TTS Warning] attempt {attempt+1}/3: {e}")
+            print(f"[TTS Warning] attempt {attempt+1}/5: {e}")
             if os.path.exists(out_mp3):
                 try:
                     os.remove(out_mp3)
@@ -794,6 +793,8 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
         return
     segments = sorted(segments, key=lambda x: x["start"])
     timeline_files, cursor = [], 0.0
+    tts_ok_count = 0
+    tts_fail_count = 0
 
     for j, seg in enumerate(segments):
         start_t = max(cursor, float(seg["start"]))
@@ -813,6 +814,7 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
         if ok and os.path.exists(raw_mp3):
             tts_dur = get_duration(raw_mp3)
             if tts_dur > 0.08:
+                tts_ok_count += 1
                 ratio = tts_dur / slot_dur
                 af = f"atempo={min(ratio, MAX_ATEMPO):.4f},apad=whole_dur={slot_dur:.3f}" if ratio > 1.0 else f"apad=whole_dur={slot_dur:.3f}"
                 run_cmd([
@@ -822,13 +824,17 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
                 ])
                 timeline_files.append(fitted_wav)
             else:
+                tts_fail_count += 1
                 make_silence(slot_dur, fitted_wav)
                 timeline_files.append(fitted_wav)
             os.remove(raw_mp3)
         else:
+            tts_fail_count += 1
             make_silence(slot_dur, fitted_wav)
             timeline_files.append(fitted_wav)
         cursor = end_t
+
+    print(f"[TTS Summary] OK: {tts_ok_count}, Failed/Silent: {tts_fail_count}")
 
     if total_dur - cursor > 0.02:
         tail_wav = os.path.join(temp_dir, "tail.wav")
@@ -1079,12 +1085,11 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
             "ffmpeg", "-y",
             "-i", bg_source,
             "-i", merged_audio,
-            "-i", part_mp4,
             "-filter_complex",
             f"[0:a]aresample=44100,aformat=channel_layouts=stereo,volume={BG_VOLUME}[bg];"
             f"[1:a]aresample=44100,aformat=channel_layouts=stereo,volume={DUB_VOLUME}[dub];"
             f"[bg][dub]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[outa]",
-            "-map", "2:v:0",
+            "-map", "0:v:0",
             "-map", "[outa]",
             "-c:v", "copy",
             "-c:a", "aac",
@@ -1167,4 +1172,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
