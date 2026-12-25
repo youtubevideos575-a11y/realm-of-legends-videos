@@ -76,8 +76,8 @@ jobs:
           KEEP_ORIG_AUDIO: "1"
           USE_SEPARATOR: "0"
           DEMUCS_MODEL: "htdemucs"
-          BG_VOLUME: "0.25"
-          DUB_VOLUME: "1.6"
+          BG_VOLUME: "0.18"
+          DUB_VOLUME: "1.8"
           SKIP_UNTRANSLATED_TTS: "0"
           TRANSLATE_LINE_RETRIES: "2"
           WHISPER_MODEL: "base"
@@ -105,3 +105,4 @@ jobs:
             work_dub/failure_summary.txt
           if-no-files-found: ignore
           retention-days: 7
+
