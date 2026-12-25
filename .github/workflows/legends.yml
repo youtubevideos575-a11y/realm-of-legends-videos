@@ -75,9 +75,10 @@ jobs:
           START_PART: ${{ github.event.inputs.start_part }}
           KEEP_ORIG_AUDIO: "1"
           USE_SEPARATOR: "0"
+          USE_AUTO_DUCKING: "1"
           DEMUCS_MODEL: "htdemucs"
-          BG_VOLUME: "0.18"
-          DUB_VOLUME: "1.8"
+          BG_VOLUME: "0.28"
+          DUB_VOLUME: "1.9"
           SKIP_UNTRANSLATED_TTS: "0"
           TRANSLATE_LINE_RETRIES: "2"
           WHISPER_MODEL: "base"
