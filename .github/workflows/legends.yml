@@ -1,4 +1,4 @@
-name: Auto English Dub Video & Upload
+name: Auto Dub Video & Upload
 
 permissions:
   contents: read
@@ -77,7 +77,7 @@ jobs:
           USE_SEPARATOR: "0"
           USE_AUTO_DUCKING: "1"
           DEMUCS_MODEL: "htdemucs"
-          BG_VOLUME: "0.28"
+          BG_VOLUME: "0.22"
           DUB_VOLUME: "1.9"
           SKIP_UNTRANSLATED_TTS: "0"
           TRANSLATE_LINE_RETRIES: "2"
