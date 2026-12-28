@@ -45,7 +45,7 @@ KEEP_ORIG_AUDIO = os.environ.get("KEEP_ORIG_AUDIO", "1").strip() == "1"
 USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "0").strip() == "1"
 USE_AUTO_DUCKING = os.environ.get("USE_AUTO_DUCKING", "1").strip() == "1"
 DEMUCS_MODEL = os.environ.get("DEMUCS_MODEL", "htdemucs").strip()
-BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.28" if KEEP_ORIG_AUDIO else "0.0"))
+BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.22" if KEEP_ORIG_AUDIO else "0.0"))
 DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.9"))
 SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "0").strip() == "1"
 WORK_DIR = "work_dub"
@@ -60,10 +60,10 @@ VOICE_MAP = {
 }
 VOICE = VOICE_MAP.get(TARGET_LANG, "en-US-ChristopherNeural")
 
+# Sahi aur chalne wale Gemini models
 GEMINI_MODELS = [
+    "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
 ]
 
 # Retry & Circuit-Breaker Config
@@ -409,9 +409,13 @@ def translate_single_line_with_retry(src_text, dur):
     if src_text in TRANSLATION_CACHE:
         return TRANSLATION_CACHE[src_text], "cache"
 
-    lang_name = "English" if TARGET_LANG == "en" else "Hindi"
+    if TARGET_LANG == "hi":
+        lang_rule = "simple everyday spoken Hindi (NOT heavy/pure Sanskritized Hindi)"
+    else:
+        lang_rule = "natural English"
+
     prompt = (
-        f"Translate this dialogue into one short, natural {lang_name} dub line "
+        f"Translate this dialogue into one short, natural {lang_rule} dub line "
         f"(fits in {dur:.1f}s). Return ONLY the translated line:\n{src_text}"
     )
 
@@ -508,13 +512,21 @@ def transcribe_with_whisper(audio_wav):
 
 
 def translate_batch_multi_ai(batch_segments):
-    lang_name = "English" if TARGET_LANG == "en" else "Hindi"
+    if TARGET_LANG == "hi":
+        style_rule = (
+            "simple, natural everyday spoken Hindi (NOT pure/heavy Sanskritized Hindi). "
+            "Keep cultivation/donghua terms like Dou Qi, Qi, sect, master easy to understand."
+        )
+    else:
+        style_rule = "short, natural, punchy spoken English suitable for anime/donghua dubbing."
+
     items = [
         {"id": i, "dur": round(max(0.4, s["end"] - s["start"]), 2), "text": s["src_text"]}
         for i, s in enumerate(batch_segments)
     ]
     prompt = f"""
-Translate each dialogue item into very SHORT, natural, punchy {lang_name} that fits inside its "dur" seconds.
+Translate each dialogue item into very SHORT, {style_rule}
+Each line must fit comfortably inside its "dur" seconds.
 Input JSON:
 {json.dumps(items, ensure_ascii=False)}
 Return STRICT JSON array ONLY with the SAME "id" values:
@@ -654,10 +666,10 @@ def generate_metadata_with_gemini(part_num, total_parts, sample_script, chapters
         "title": f"Everyone Mocked the Weakest Cultivator—Until His Forbidden Power Awakened{part_tag}",
         "summary_hook": (
             "Betrayed and underestimated by everyone in his clan, a young cultivator unlocks an ancient forbidden power that shakes the heavens!\n\n"
-            "Watch this intense 3D Donghua cultivation saga dubbed in clear English with immersive sound effects."
+            f"Watch this intense 3D Donghua cultivation saga dubbed in clear {lang_name} with immersive sound effects."
         ),
         "tags": [
-            "donghua", "cultivation anime", "3d donghua", "english dubbed donghua",
+            "donghua", "cultivation anime", "3d donghua", f"{lang_name.lower()} dubbed donghua",
             "overpowered mc", "martial arts", "xianxia", "anime story", "full dubbed"
         ],
         "hook": "GOD AWAKENED",
@@ -672,7 +684,7 @@ def generate_metadata_with_gemini(part_num, total_parts, sample_script, chapters
         data = fallback_data
     else:
         prompt = f"""
-You are a top viral YouTube strategist for 3D Chinese Donghua & Cultivation Anime channels (like HUNG Supreme Evolution).
+You are a top viral YouTube strategist for 3D Chinese Donghua & Cultivation Anime channels.
 Read this {lang_name} story excerpt (Part {part_num} of {total_parts}):
 ---
 {sample_script[:3000]}
@@ -681,7 +693,7 @@ Return STRICT JSON ONLY (no markdown fences) with these exact keys:
 {{
   "title": "ONE-LINE high-CTR viral YouTube title (max 85 chars) with emotional curiosity hook + '{part_tag}' at the end.",
   "summary_hook": "2 punchy paragraphs summarizing the thrilling plot, betrayal, power-up, and climax of this episode to hook viewers to watch till the end.",
-  "tags": ["donghua", "cultivation anime", "3d donghua", "anime recap", "english dubbed donghua", "martial arts anime", "overpowered mc", "system anime", "xianxia", "donghua full movie", "new donghua 2026", "cultivation story"],
+  "tags": ["donghua", "cultivation anime", "3d donghua", "anime recap", "{lang_name.lower()} dubbed donghua", "martial arts anime", "overpowered mc", "system anime", "xianxia", "donghua full movie", "new donghua 2026", "cultivation story"],
   "hook": "2-3 WORD VIRAL THUMBNAIL TEXT IN ALL CAPS (e.g. GOD AWAKENED, 1000X POWER, BETRAYED TO KING)",
   "thumb_prompt": "Masterpiece 3D Chinese Donghua CGI key art thumbnail, Unreal Engine 5 render, 8k resolution. On the RIGHT and CENTER-RIGHT: a handsome cool young male cultivator hero with glowing golden-blue eyes and flowing dark hair standing beside a stunning ethereal jade-beauty heroine in flowing silk robes with glowing celestial aura, intense dramatic expressions, blazing golden dragon spirit and magical energy swirling around them. On the LEFT third: dark moody atmospheric smoke and shadow space for bold text. Sharp focus, cinematic rim lighting, vibrant contrast, no text, no letters, no watermark"
 }}
@@ -698,7 +710,7 @@ Return STRICT JSON ONLY (no markdown fences) with these exact keys:
     full_desc = (
         f"{data.get('summary_hook', '')}\n\n"
         f"⏱️ CHAPTERS:\n{chapters_text}\n\n"
-        f"🔔 Subscribe to Realm of Legends for daily full-length 3D Donghua episodes!\n"
+        f"🔔 Subscribe for daily full-length 3D Donghua episodes!\n"
         f"📌 Note: This episode features AI-assisted {lang_name} voice dubbing for international fans.\n\n"
         f"#Donghua #Cultivation #3DDonghua #Anime #Xianxia #OverpoweredMC #FullEpisode"
     )
@@ -1095,7 +1107,6 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
 
     translated_segs = translate_all_segments(raw_segs, batch_size=TRANSLATE_BATCH_SIZE)
 
-    # Save checkpoint script for easy inspection in GitHub Artifacts
     script_path = os.path.join(OUTPUT_DIR, f"dubbed_script_{TARGET_LANG}_part_{part_num}.json")
     with open(script_path, "w", encoding="utf-8") as f:
         json.dump(translated_segs, f, ensure_ascii=False, indent=2)
