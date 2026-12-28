@@ -18,6 +18,40 @@ on:
         options:
           - en
           - hi
+      src_lang:
+        description: "Original video language (zh = Chinese drama/donghua, auto = detect)"
+        required: false
+        default: "zh"
+        type: choice
+        options:
+          - zh
+          - auto
+          - en
+      whisper_model:
+        description: "Whisper model (small = best balance, base = fast, medium = sharpest)"
+        required: false
+        default: "small"
+        type: choice
+        options:
+          - small
+          - base
+          - medium
+      use_separator:
+        description: "Demucs se original voice hatani hai? (0 = fast, 1 = clean BGM only)"
+        required: false
+        default: "0"
+        type: choice
+        options:
+          - "0"
+          - "1"
+      use_intro_outro:
+        description: "Intro/Outro card lagana hai? (1 = haan, 0 = nahi)"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "0"
       start_part:
         description: "Kaun sa part chalana hai (1, 2, 3...)"
         required: false
@@ -54,12 +88,12 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install --no-cache-dir edge-tts gdown requests pillow google-auth google-auth-oauthlib google-api-python-client faster-whisper deep-translator demucs soundfile
+          pip install --no-cache-dir edge-tts gdown requests pillow google-auth google-auth-oauthlib google-api-python-client faster-whisper deep-translator demucs soundfile numpy
 
-      - name: Verify script & separator imports
+      - name: Verify script & imports
         run: |
           python -m py_compile story_test_bot.py
-          python -c "import deep_translator, edge_tts, faster_whisper, demucs; print('DEPS_OK')"
+          python -c "import deep_translator, edge_tts, faster_whisper, demucs, soundfile, numpy; print('DEPS_OK')"
 
       - name: Run Dubbing & Upload Bot
         env:
@@ -69,19 +103,25 @@ jobs:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
+          GLOSSARY_EXTRA_JSON: ${{ secrets.GLOSSARY_EXTRA_JSON }}
           UPLOAD_TO_YOUTUBE: ${{ github.event.inputs.upload_youtube }}
           INPUT: ${{ github.event.inputs.input }}
           LANGUAGE: ${{ github.event.inputs.language }}
+          SRC_LANG: ${{ github.event.inputs.src_lang }}
           START_PART: ${{ github.event.inputs.start_part }}
           KEEP_ORIG_AUDIO: "1"
-          USE_SEPARATOR: "0"
+          USE_SEPARATOR: ${{ github.event.inputs.use_separator }}
+          USE_INTRO_OUTRO: ${{ github.event.inputs.use_intro_outro }}
           USE_AUTO_DUCKING: "1"
           DEMUCS_MODEL: "htdemucs"
           BG_VOLUME: "0.22"
-          DUB_VOLUME: "1.9"
+          DUB_VOLUME: "1.6"
+          MAX_ATEMPO: "1.75"
+          TTS_CONCURRENCY: "2"
           SKIP_UNTRANSLATED_TTS: "0"
           TRANSLATE_LINE_RETRIES: "2"
-          WHISPER_MODEL: "base"
+          WHISPER_MODEL: ${{ github.event.inputs.whisper_model }}
+          GEMINI_MODELS: "gemini-2.5-flash,gemini-2.5-flash-lite"
           PYTHONUNBUFFERED: "1"
         run: |
           python story_test_bot.py
