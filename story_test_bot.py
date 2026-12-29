@@ -44,7 +44,7 @@ _raw_start_part = os.environ.get("START_PART", "1").strip()
 START_PART = max(1, int(_raw_start_part)) if _raw_start_part.isdigit() else 1
 MAX_PARTS_PER_RUN = 1  # Har run mein 1 part (safe finish)
 
-PART_MINUTES = max(10, min(120, int(os.environ.get("PART_MINUTES", "60").strip() or "60")))
+PART_MINUTES = max(10, min(120, int(os.environ.get("PART_MINUTES", "30").strip() or "30")))
 PART_SEC = PART_MINUTES * 60
 
 MAX_ATEMPO = float(os.environ.get("MAX_ATEMPO", "1.85"))
@@ -52,25 +52,28 @@ TTS_CONCURRENCY = max(1, min(6, int(os.environ.get("TTS_CONCURRENCY", "4"))))
 TTS_TIMEOUT_SEC = max(10, min(60, int(os.environ.get("TTS_TIMEOUT_SEC", "20"))))
 TTS_RETRIES = max(1, min(3, int(os.environ.get("TTS_RETRIES", "2"))))
 CMD_TIMEOUT_SEC = max(120, int(os.environ.get("CMD_TIMEOUT_SEC", "1800")))
-MAX_RUNTIME_MIN = max(30, int(os.environ.get("MAX_RUNTIME_MIN", "320")))
+MAX_RUNTIME_MIN = max(30, int(os.environ.get("MAX_RUNTIME_MIN", "325")))
 DEADLINE_TS = RUN_START_TS + MAX_RUNTIME_MIN * 60
 
-KEEP_ORIG_AUDIO = os.environ.get("KEEP_ORIG_AUDIO", "1").strip() == "1"
-USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "0").strip() == "1"
+USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "1").strip() == "1"
+# STRICT RULE: Raw Chinese audio is NEVER mixed back in; background exists ONLY when Demucs removes vocals!
+KEEP_ORIG_AUDIO = USE_SEPARATOR
 USE_INTRO_OUTRO = os.environ.get("USE_INTRO_OUTRO", "0").strip() == "1"
 USE_AUTO_DUCKING = os.environ.get("USE_AUTO_DUCKING", "1").strip() == "1"
 DEMUCS_MODEL = os.environ.get("DEMUCS_MODEL", "htdemucs").strip()
-DEMUCS_CHUNK_SEC = 300  # 5-min chunks prevent CPU OOM & give live progress
-BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.22" if KEEP_ORIG_AUDIO else "0.0"))
+DEMUCS_CHUNK_SEC = 300  # 5-min chunks: low RAM/disk + live progress + deadline check
+BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.45")) if USE_SEPARATOR else 0.0
 DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.65"))
-SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "0").strip() == "1"
+# Default 1 so raw untranslated Chinese text is NEVER read aloud by Edge-TTS!
+SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "1").strip() == "1"
 
 WORK_DIR = "work_dub"
 OUTPUT_DIR = os.path.join(WORK_DIR, "output")
 
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "small").strip()
 WHISPER_BEAM_SIZE = max(1, min(5, int(os.environ.get("WHISPER_BEAM_SIZE", "1"))))
-WORD_TIMESTAMPS = os.environ.get("WORD_TIMESTAMPS", "0").strip() == "1"
+# Default 1: word_timestamps=True locks dialogue to exact mouth movement / scene!
+WORD_TIMESTAMPS = os.environ.get("WORD_TIMESTAMPS", "1").strip() == "1"
 WHISPER_MODEL = None
 DETECTED_SRC_LANG = "zh" if SRC_LANG == "zh" else "auto"
 
@@ -241,7 +244,6 @@ def gemini_available():
 
 
 def save_failure_diagnostics(stage, exc, detail=""):
-    """Save sanitized error details for artifact upload and review."""
     os.makedirs(WORK_DIR, exist_ok=True)
     tb = traceback.format_exc()
     elapsed_min = (time.time() - RUN_START_TS) / 60.0
@@ -252,9 +254,12 @@ def save_failure_diagnostics(stage, exc, detail=""):
         "target_lang": TARGET_LANG,
         "src_lang": SRC_LANG,
         "whisper_model": WHISPER_MODEL_SIZE,
+        "word_timestamps": WORD_TIMESTAMPS,
         "part_minutes": PART_MINUTES,
         "start_part": START_PART,
         "use_separator": USE_SEPARATOR,
+        "keep_orig_audio": KEEP_ORIG_AUDIO,
+        "skip_untranslated_tts": SKIP_UNTRANSLATED_TTS,
         "provider_state": PROVIDER_STATE,
         "error": str(exc),
         "traceback_tail": tb[-3500:],
@@ -267,17 +272,19 @@ def save_failure_diagnostics(stage, exc, detail=""):
         f.write(f"Stage: {stage} ({report['detail']})\n")
         f.write(f"Elapsed: {elapsed_min:.1f} min / limit {MAX_RUNTIME_MIN} min\n")
         f.write(f"Part: {START_PART} ({PART_MINUTES} min) | Src: {SRC_LANG} -> Target: {TARGET_LANG}\n")
-        f.write(f"Whisper: {WHISPER_MODEL_SIZE} (beam={WHISPER_BEAM_SIZE}, word_ts={WORD_TIMESTAMPS}) | Separator: {USE_SEPARATOR}\n")
+        f.write(
+            f"Whisper: {WHISPER_MODEL_SIZE} (beam={WHISPER_BEAM_SIZE}, word_ts={WORD_TIMESTAMPS}) | "
+            f"Separator: {USE_SEPARATOR} | SkipUntranslated: {SKIP_UNTRANSLATED_TTS}\n"
+        )
         f.write(f"Provider State: {json.dumps(PROVIDER_STATE, ensure_ascii=False)}\n")
         f.write(f"Error: {exc}\n\n")
         f.write(tb[-2500:])
 
 
 def _handle_termination_signal(signum, _frame):
-    sig_name = f"Signal {signum}"
     save_failure_diagnostics(
         RUN_STATUS.get("stage", "unknown"),
-        RuntimeError(f"Terminated by {sig_name} (cancelled or timeout reached)."),
+        RuntimeError(f"Terminated by Signal {signum} (cancelled or timeout reached)."),
         detail=RUN_STATUS.get("detail", ""),
     )
     sys.exit(128 + signum)
@@ -311,6 +318,42 @@ def get_duration(file_path):
     return float(run_cmd(cmd, timeout=60).strip())
 
 
+def get_stream_start_time(file_path, stream_sel):
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", stream_sel,
+        "-show_entries", "stream=start_time",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        file_path,
+    ]
+    try:
+        lines = [ln.strip() for ln in run_cmd(cmd, timeout=30).splitlines() if ln.strip()]
+        if lines and lines[0].upper() != "N/A":
+            return float(lines[0])
+    except Exception:
+        pass
+    return 0.0
+
+
+def get_stream_duration(file_path, stream_sel):
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", stream_sel,
+        "-show_entries", "stream=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        file_path,
+    ]
+    try:
+        lines = [ln.strip() for ln in run_cmd(cmd, timeout=30).splitlines() if ln.strip()]
+        if lines and lines[0].upper() != "N/A":
+            d = float(lines[0])
+            if d > 0.1:
+                return d
+    except Exception:
+        pass
+    return 0.0
+
+
 def has_audio_stream(video_path):
     cmd = [
         "ffprobe", "-v", "error",
@@ -325,16 +368,42 @@ def has_audio_stream(video_path):
         return False
 
 
-def separate_instrumental_audio(part_mp4, part_dir):
-    """Chunked Demucs separation: 5-min WAV chunks, CPU threads, --shifts 0, low RAM & disk."""
+def build_sync_audio_filter(av_offset, target_dur, sr=44100, channels=2):
+    """Align extracted audio sample 0 strictly to video frame 0 (eliminates -c copy PTS drift)."""
+    ch_layout = "mono" if channels == 1 else "stereo"
+    parts = [f"aresample={sr}:async=1", f"aformat=channel_layouts={ch_layout}"]
+    if av_offset > 0.015:
+        delay_ms = int(round(av_offset * 1000.0))
+        parts.append(f"adelay={delay_ms}:all=1")
+    elif av_offset < -0.015:
+        parts.append(f"atrim=start={-av_offset:.4f},asetpts=PTS-STARTPTS")
+    if target_dur and target_dur > 0.1:
+        parts.append(f"apad=whole_dur={target_dur:.4f},atrim=0:{target_dur:.4f},asetpts=PTS-STARTPTS")
+    return ",".join(parts)
+
+
+def separate_audio_with_demucs(part_mp4, part_dir, av_offset=0.0, target_dur=0.0):
+    """Split audio into clean BGM/Fighting (no_vocals) + pure Chinese speech (vocals).
+
+    Returns (bg_instrumental_wav, vocals_16k_wav).
+    Uses direct Python Demucs API (loads model ONCE, bypasses torchaudio codec issues)
+    with CLI fallback.
+    """
     chunk_dir = os.path.join(part_dir, "demucs_chunks")
+    if os.path.exists(chunk_dir):
+        shutil.rmtree(chunk_dir, ignore_errors=True)
     os.makedirs(chunk_dir, exist_ok=True)
     chunk_pattern = os.path.join(chunk_dir, "in_%03d.wav")
 
-    print(f"Splitting audio into {DEMUCS_CHUNK_SEC // 60}-min chunks for Demucs...")
+    sync_af = build_sync_audio_filter(av_offset, target_dur, sr=44100, channels=2)
+    print(
+        f"Extracting video-synced audio (av_offset={av_offset:+.3f}s) into "
+        f"{DEMUCS_CHUNK_SEC // 60}-min chunks for Demucs..."
+    )
     run_cmd([
         "ffmpeg", "-y", "-i", part_mp4,
-        "-vn", "-ac", "2", "-ar", "44100",
+        "-vn", "-af", sync_af,
+        "-ac", "2", "-ar", "44100",
         "-f", "segment", "-segment_time", str(DEMUCS_CHUNK_SEC),
         "-reset_timestamps", "1",
         chunk_pattern,
@@ -347,60 +416,120 @@ def separate_instrumental_audio(part_mp4, part_dir):
     if not chunks:
         raise RuntimeError("No audio chunks produced for Demucs.")
 
-    jobs = max(1, os.cpu_count() or 2)
-    clean_chunks = []
-    for idx, ch_wav in enumerate(chunks, 1):
-        check_deadline(f"demucs chunk {idx}/{len(chunks)}")
-        set_status("demucs", f"chunk {idx}/{len(chunks)}")
-        sep_out = os.path.join(chunk_dir, f"sep_{idx:03d}")
-        os.makedirs(sep_out, exist_ok=True)
-
-        t0 = time.time()
-        print(f"[Demucs] Processing chunk {idx}/{len(chunks)} (threads={jobs}, shifts=0)...")
-        run_cmd([
-            "demucs",
-            "-n", DEMUCS_MODEL,
-            "--two-stems", "vocals",
-            "--shifts", "0",
-            "-j", str(jobs),
-            "-o", sep_out,
-            ch_wav,
-        ], timeout=1200)
-
-        base_name = os.path.splitext(os.path.basename(ch_wav))[0]
-        no_vocals = os.path.join(sep_out, DEMUCS_MODEL, base_name, "no_vocals.wav")
-        if not os.path.exists(no_vocals):
-            for root, _, files in os.walk(sep_out):
-                if "no_vocals.wav" in files:
-                    no_vocals = os.path.join(root, "no_vocals.wav")
-                    break
-        if not os.path.exists(no_vocals):
-            raise RuntimeError(f"Demucs no_vocals.wav missing for chunk {idx}.")
-
-        clean_ch = os.path.join(chunk_dir, f"clean_{idx:03d}.wav")
-        shutil.move(no_vocals, clean_ch)
-        clean_chunks.append(clean_ch)
-
-        shutil.rmtree(sep_out, ignore_errors=True)
-        if os.path.exists(ch_wav):
-            os.remove(ch_wav)
-        print(f"[Demucs] Chunk {idx}/{len(chunks)} done in {(time.time() - t0) / 60:.1f} min")
-
-    concat_list = os.path.join(chunk_dir, "concat.txt")
-    with open(concat_list, "w", encoding="utf-8") as f:
-        for p in clean_chunks:
-            esc = os.path.abspath(p).replace("'", "'\\''")
-            f.write(f"file '{esc}'\n")
-
     clean_bg_wav = os.path.join(part_dir, "bg_instrumental.wav")
-    run_cmd([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-        "-i", concat_list, "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
-        clean_bg_wav,
-    ], timeout=300)
+    voc_44k_wav = os.path.join(part_dir, "orig_vocals_44k.wav")
+    voc_16k_wav = os.path.join(part_dir, "orig_vocals_16k.wav")
 
-    shutil.rmtree(chunk_dir, ignore_errors=True)
-    return clean_bg_wav
+    jobs = max(1, os.cpu_count() or 2)
+    use_python_api = False
+    model = None
+    torch_mod = None
+    apply_model_fn = None
+    v_idx = None
+
+    try:
+        import torch as _torch
+        from demucs.pretrained import get_model as _get_model
+        from demucs.apply import apply_model as _apply_model
+
+        _torch.set_num_threads(jobs)
+        print(f"[Demucs] Loading {DEMUCS_MODEL} ONCE in Python (CPU threads={jobs}, overlap=0.1)...")
+        model = _get_model(DEMUCS_MODEL)
+        model.cpu()
+        model.eval()
+        v_idx = model.sources.index("vocals")
+        torch_mod = _torch
+        apply_model_fn = _apply_model
+        use_python_api = True
+    except Exception as e:
+        print(f"[Demucs API Warning] Falling back to Demucs CLI ({e})")
+
+    try:
+        with (
+            sf.SoundFile(clean_bg_wav, mode="w", samplerate=44100, channels=2, subtype="PCM_16") as bg_out,
+            sf.SoundFile(voc_44k_wav, mode="w", samplerate=44100, channels=1, subtype="PCM_16") as voc_out,
+        ):
+            for idx, ch_wav in enumerate(chunks, 1):
+                check_deadline(f"demucs chunk {idx}/{len(chunks)}")
+                set_status("demucs", f"chunk {idx}/{len(chunks)}")
+                t0 = time.time()
+
+                if use_python_api:
+                    print(f"[Demucs] Separating chunk {idx}/{len(chunks)} (removes Chinese voices, keeps fighting/BGM)...")
+                    audio, _sr = sf.read(ch_wav, dtype="float32", always_2d=True)
+                    if audio.shape[1] == 1:
+                        audio = np.repeat(audio, 2, axis=1)
+                    elif audio.shape[1] > 2:
+                        audio = audio[:, :2]
+                    orig_samples = audio.shape[0]
+                    wav_t = torch_mod.from_numpy(np.ascontiguousarray(audio.T, dtype=np.float32))
+                    ref = wav_t.mean(0)
+                    ref_mean = ref.mean()
+                    ref_std = ref.std().clamp(min=1e-8)
+                    wav_in = ((wav_t - ref_mean) / ref_std).unsqueeze(0)
+
+                    with torch_mod.no_grad():
+                        sources = apply_model_fn(
+                            model,
+                            wav_in,
+                            device="cpu",
+                            shifts=0,
+                            split=True,
+                            overlap=0.1,
+                            progress=False,
+                        )[0]
+                    sources = sources * ref_std + (ref_mean / sources.shape[0])
+                    voc_t = sources[v_idx]
+                    no_voc_t = sources.sum(dim=0) - voc_t
+
+                    no_voc_np = np.clip(no_voc_t.cpu().numpy().T[:orig_samples], -0.99, 0.99)
+                    voc_mono_np = np.clip(voc_t.mean(dim=0).cpu().numpy()[:orig_samples], -0.99, 0.99)
+                    bg_out.write(no_voc_np)
+                    voc_out.write(voc_mono_np)
+                else:
+                    sep_out = os.path.join(chunk_dir, f"sep_{idx:03d}")
+                    os.makedirs(sep_out, exist_ok=True)
+                    print(f"[Demucs CLI] Separating chunk {idx}/{len(chunks)} (threads={jobs}, shifts=0, overlap=0.1)...")
+                    run_cmd([
+                        "demucs",
+                        "-n", DEMUCS_MODEL,
+                        "--two-stems", "vocals",
+                        "--shifts", "0",
+                        "--overlap", "0.1",
+                        "-j", str(jobs),
+                        "-o", sep_out,
+                        ch_wav,
+                    ], timeout=1500)
+
+                    no_voc_path, voc_path = "", ""
+                    for root, _, files in os.walk(sep_out):
+                        if "no_vocals.wav" in files:
+                            no_voc_path = os.path.join(root, "no_vocals.wav")
+                        if "vocals.wav" in files:
+                            voc_path = os.path.join(root, "vocals.wav")
+                    if not no_voc_path or not voc_path:
+                        raise RuntimeError(f"Demucs stems missing for chunk {idx}.")
+
+                    no_voc_np, _ = sf.read(no_voc_path, dtype="float32", always_2d=True)
+                    voc_np, _ = sf.read(voc_path, dtype="float32", always_2d=True)
+                    bg_out.write(np.clip(no_voc_np[:, :2], -0.99, 0.99))
+                    voc_out.write(np.clip(voc_np.mean(axis=1), -0.99, 0.99))
+                    shutil.rmtree(sep_out, ignore_errors=True)
+
+                if os.path.exists(ch_wav):
+                    os.remove(ch_wav)
+                print(f"[Demucs] Chunk {idx}/{len(chunks)} done in {(time.time() - t0) / 60:.1f} min")
+    finally:
+        shutil.rmtree(chunk_dir, ignore_errors=True)
+
+    run_cmd([
+        "ffmpeg", "-y", "-i", voc_44k_wav,
+        "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+        voc_16k_wav,
+    ], timeout=180)
+    if os.path.exists(voc_44k_wav):
+        os.remove(voc_44k_wav)
+    return clean_bg_wav, voc_16k_wav
 
 
 def get_whisper_model():
@@ -825,21 +954,11 @@ def enforce_translation_rules(src, text):
 
 
 def _gt_http_one(txt, src_lang, target):
-    """Direct Google Translate HTTP call with strict socket timeout (never hangs)."""
     url = "https://translate.googleapis.com/translate_a/single"
-    params = {
-        "client": "gtx",
-        "sl": src_lang,
-        "tl": target,
-        "dt": "t",
-        "q": txt,
-    }
+    params = {"client": "gtx", "sl": src_lang, "tl": target, "dt": "t", "q": txt}
     try:
         r = requests.get(
-            url,
-            params=params,
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=FALLBACK_TIMEOUT_SEC,
+            url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=FALLBACK_TIMEOUT_SEC
         )
         if r.status_code != 200:
             return "", f"HTTP {r.status_code}", r.status_code
@@ -853,7 +972,6 @@ def _gt_http_one(txt, src_lang, target):
 
 
 def _mm_http_one(txt, src_lang, target):
-    """Direct MyMemory HTTP call with strict socket timeout."""
     url = "https://api.mymemory.translated.net/get"
     params = {"q": txt, "langpair": f"{src_lang}|{target}"}
     try:
@@ -871,16 +989,13 @@ def _mm_http_one(txt, src_lang, target):
 
 
 def _pack_chunks_by_chars(lines, max_lines=10, max_chars=750):
-    chunks = []
-    cur = []
-    cur_len = 0
+    chunks, cur, cur_len = [], [], 0
     for ln in lines:
         clean = re.sub(r"\s+", " ", ln).strip()
         add_len = len(clean) + 1
         if cur and (len(cur) >= max_lines or cur_len + add_len > max_chars):
             chunks.append(cur)
-            cur = []
-            cur_len = 0
+            cur, cur_len = [], 0
         cur.append(clean)
         cur_len += add_len
     if cur:
@@ -889,10 +1004,8 @@ def _pack_chunks_by_chars(lines, max_lines=10, max_chars=750):
 
 
 def translate_fallback_batch(src_texts):
-    """Fast timeout-safe Google Translate + MyMemory fallback (no ThreadPool storm)."""
     results = {}
-    unique = []
-    seen = set()
+    unique, seen = [], set()
     for t in src_texts:
         tt = (t or "").strip()
         if not tt or tt in seen:
@@ -909,13 +1022,11 @@ def translate_fallback_batch(src_texts):
     target = "en" if TARGET_LANG == "en" else "hi"
     src_lang = "zh-CN" if DETECTED_SRC_LANG.startswith("zh") else ("auto" if DETECTED_SRC_LANG in ("", "auto") else DETECTED_SRC_LANG)
 
-    # Step 1: Safe chunked newline translation with strict timeout
     if _provider_ready("google_tx"):
         for chunk in _pack_chunks_by_chars(unique, max_lines=10, max_chars=750):
             if not _provider_ready("google_tx"):
                 break
-            joined = "\n".join(chunk)
-            out, err, code = _gt_http_one(joined, src_lang, target)
+            out, err, code = _gt_http_one("\n".join(chunk), src_lang, target)
             if err:
                 _mark_provider_fail("google_tx", f"GoogleTx: {err[:120]}", status_code=code)
                 if code == 429:
@@ -930,13 +1041,11 @@ def translate_fallback_batch(src_texts):
                         results[src] = cleaned
                         TRANSLATION_CACHE[src] = cleaned
 
-        # Small wave retry ONLY for missed lines; checks circuit breaker between waves
         missed = [t for t in unique if t not in results]
-        wave_size = 4
-        for w_start in range(0, len(missed), wave_size):
+        for w_start in range(0, len(missed), 4):
             if not _provider_ready("google_tx"):
                 break
-            wave = missed[w_start:w_start + wave_size]
+            wave = missed[w_start:w_start + 4]
             with ThreadPoolExecutor(max_workers=len(wave)) as ex:
                 futs = [(src, ex.submit(_gt_http_one, src, src_lang, target)) for src in wave]
                 for src, fut in futs:
@@ -950,16 +1059,14 @@ def translate_fallback_batch(src_texts):
                         results[src] = cleaned
                         TRANSLATION_CACHE[src] = cleaned
 
-    # Step 2: Small-wave MyMemory fallback ONLY for remaining unresolved lines
     still_missed = [t for t in unique if t not in results]
     if still_missed and _provider_ready("mymemory"):
         mm_src = "zh-CN" if DETECTED_SRC_LANG.startswith("zh") else DETECTED_SRC_LANG
         mm_tgt = "en-US" if target == "en" else "hi-IN"
-        wave_size = 2
-        for w_start in range(0, len(still_missed), wave_size):
+        for w_start in range(0, len(still_missed), 2):
             if not _provider_ready("mymemory"):
                 break
-            wave = still_missed[w_start:w_start + wave_size]
+            wave = still_missed[w_start:w_start + 2]
             with ThreadPoolExecutor(max_workers=len(wave)) as ex:
                 futs = [(src, ex.submit(_mm_http_one, src[:450], mm_src, mm_tgt)) for src in wave]
                 for src, fut in futs:
@@ -1028,8 +1135,7 @@ def translate_single_line_with_retry(
     return "", "failed"
 
 
-def split_long_segment(seg, max_dur=11.0):
-    """Lightweight punctuation split when word_timestamps=False."""
+def split_long_segment(seg, max_dur=9.0):
     dur = float(seg["end"]) - float(seg["start"])
     txt = (seg.get("src_text") or "").strip()
     if dur <= max_dur or len(txt) < 12:
@@ -1042,8 +1148,7 @@ def split_long_segment(seg, max_dur=11.0):
     total_chars = sum(len(p) for p in parts)
     if total_chars == 0:
         return [seg]
-    out = []
-    cur_t = float(seg["start"])
+    out, cur_t = [], float(seg["start"])
     for idx, p in enumerate(parts):
         frac = len(p) / total_chars
         en_t = float(seg["end"]) if idx == len(parts) - 1 else min(float(seg["end"]), cur_t + dur * frac)
@@ -1053,7 +1158,8 @@ def split_long_segment(seg, max_dur=11.0):
     return out or [seg]
 
 
-def refine_segment_from_words(seg, max_seg_dur=10.0, pause_split_sec=0.80):
+def refine_segment_from_words(seg, max_seg_dur=9.0, pause_split_sec=0.45):
+    """Tight word-level timing lock with stretched-first-word clamp (prevents early voice!)."""
     words = list(getattr(seg, "words", None) or [])
     if not words:
         txt = (seg.text or "").strip()
@@ -1077,7 +1183,7 @@ def refine_segment_from_words(seg, max_seg_dur=10.0, pause_split_sec=0.80):
             cur_dur = float(w.end) - float(cur_words[0].start)
             prev_txt = (prev_w.word or "").strip()
             ends_sentence = any(prev_txt.endswith(p) for p in ("。", "！", "？", ".", "!", "?", "；", ";"))
-            if (gap >= pause_split_sec) or (ends_sentence and cur_dur >= 2.2) or (cur_dur >= max_seg_dur and gap >= 0.20):
+            if (gap >= pause_split_sec) or (ends_sentence and cur_dur >= 1.2) or (cur_dur >= max_seg_dur and gap >= 0.15):
                 groups.append(cur_words)
                 cur_words = []
         cur_words.append(w)
@@ -1089,8 +1195,24 @@ def refine_segment_from_words(seg, max_seg_dur=10.0, pause_split_sec=0.80):
         raw_join = "".join(w.word for w in g).strip()
         if not raw_join:
             continue
-        st = max(0.0, float(g[0].start) - 0.03)
-        en = max(st + 0.15, float(g[-1].end) + 0.04)
+        st = max(0.0, float(g[0].start))
+        en = max(st + 0.15, float(g[-1].end))
+
+        # Clamp abnormally stretched first word (Whisper often smears w0 backward across silence/music)
+        w0_txt = re.sub(r"\s+", "", (g[0].word or "").strip())
+        w0_dur = float(g[0].end) - float(g[0].start)
+        max_w0_dur = min(1.20, max(0.55, 0.40 * max(1, len(w0_txt)) + 0.25))
+        if len(g) >= 2 and w0_dur > max_w0_dur + 0.15:
+            st = max(st, float(g[0].end) - max_w0_dur)
+
+        # Clamp abnormally stretched last word too
+        wl_txt = re.sub(r"\s+", "", (g[-1].word or "").strip())
+        wl_dur = float(g[-1].end) - float(g[-1].start)
+        max_wl_dur = min(1.40, max(0.60, 0.45 * max(1, len(wl_txt)) + 0.30))
+        if len(g) >= 2 and wl_dur > max_wl_dur + 0.25:
+            en = min(en, float(g[-1].start) + max_wl_dur)
+
+        en = max(st + 0.15, en)
         refined.append({
             "start": round(st, 3),
             "end": round(en, 3),
@@ -1099,7 +1221,72 @@ def refine_segment_from_words(seg, max_seg_dur=10.0, pause_split_sec=0.80):
     return refined
 
 
-def merge_short_segments(segments, max_gap=0.35, min_dur=0.8, max_merged_dur=9.0):
+def snap_segments_to_vocal_onset(segments, vocals_wav):
+    """Snap Whisper timestamps strictly to real speech onset on Demucs-isolated vocals."""
+    if not segments or not vocals_wav or not os.path.exists(vocals_wav):
+        return segments
+    try:
+        audio, sr = sf.read(vocals_wav, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        frame_len = max(1, int(sr * 0.02))  # 20ms frames
+        total_len = len(audio)
+        snapped_count = 0
+        total_shift_ms = 0.0
+
+        for seg in segments:
+            s_idx = max(0, int(round(float(seg["start"]) * sr)))
+            e_idx = min(total_len, int(round(float(seg["end"]) * sr)))
+            if e_idx - s_idx < frame_len * 4:
+                continue
+            clip = audio[s_idx:e_idx]
+            n_frames = len(clip) // frame_len
+            if n_frames < 4:
+                continue
+            frames = clip[:n_frames * frame_len].reshape(n_frames, frame_len)
+            rms = np.sqrt(np.mean(frames * frames, axis=1))
+            peak = float(np.max(rms))
+            if peak < 0.008:
+                continue
+            thr = max(0.008, peak * 0.08)
+            active = np.where(rms >= thr)[0]
+            if len(active) == 0:
+                continue
+
+            first_k = int(active[0])
+            last_k = int(active[-1])
+            orig_st = float(seg["start"])
+            orig_en = float(seg["end"])
+            new_st = orig_st
+            new_en = orig_en
+
+            # Advance start ONLY when >= 60ms of silence sits before real speech (keep 20ms cushion)
+            if first_k >= 3:
+                cand_st = orig_st + max(0.0, (first_k - 1) * 0.02)
+                if orig_en - cand_st >= 0.15:
+                    new_st = cand_st
+
+            # Trim excessive silence (> 200ms) at tail
+            tail_silent = n_frames - 1 - last_k
+            if tail_silent >= 10:
+                cand_en = orig_st + min(n_frames * 0.02, (last_k + 3) * 0.02)
+                if cand_en - new_st >= 0.15:
+                    new_en = cand_en
+
+            if new_st > orig_st + 0.02 or new_en < orig_en - 0.05:
+                seg["start"] = round(new_st, 3)
+                seg["end"] = round(new_en, 3)
+                snapped_count += 1
+                total_shift_ms += (new_st - orig_st) * 1000.0
+
+        avg_ms = (total_shift_ms / snapped_count) if snapped_count else 0.0
+        print(f"[Onset Snap] Tightened {snapped_count}/{len(segments)} lines to real vocal onset (avg +{avg_ms:.0f}ms).")
+    except Exception as e:
+        print(f"[Onset Snap Warning] Skipped ({e})")
+    return segments
+
+
+def merge_short_segments(segments, max_gap=0.18, min_dur=0.6, max_merged_dur=7.5):
     if not segments:
         return []
     merged = [dict(segments[0])]
@@ -1118,7 +1305,7 @@ def merge_short_segments(segments, max_gap=0.35, min_dur=0.8, max_merged_dur=9.0
     return merged
 
 
-def transcribe_with_whisper(audio_wav, total_dur):
+def transcribe_with_whisper(audio_wav, total_dur, is_isolated_vocals=False):
     global DETECTED_SRC_LANG
     model = get_whisper_model()
     lang_arg = None if SRC_LANG == "auto" else SRC_LANG
@@ -1126,7 +1313,8 @@ def transcribe_with_whisper(audio_wav, total_dur):
 
     print(
         f"Transcribing with faster-whisper ({WHISPER_MODEL_SIZE}, "
-        f"beam={WHISPER_BEAM_SIZE}, best_of=1, temp=0.0, vad=True, word_ts={WORD_TIMESTAMPS})..."
+        f"beam={WHISPER_BEAM_SIZE}, best_of=1, temp=0.0, vad=True, "
+        f"word_ts={WORD_TIMESTAMPS}, vocals_only={is_isolated_vocals})..."
     )
 
     def _run_transcribe(use_vad):
@@ -1144,7 +1332,7 @@ def transcribe_with_whisper(audio_wav, total_dur):
             "initial_prompt": init_prompt,
         }
         if use_vad:
-            kwargs["vad_parameters"] = {"min_silence_duration_ms": 500, "speech_pad_ms": 200}
+            kwargs["vad_parameters"] = {"min_silence_duration_ms": 400, "speech_pad_ms": 60}
         return model.transcribe(audio_wav, **kwargs)
 
     try:
@@ -1197,6 +1385,9 @@ def transcribe_with_whisper(audio_wav, total_dur):
             last_norm = norm
             last_end = p["end"]
             results.append(p)
+
+    if is_isolated_vocals:
+        results = snap_segments_to_vocal_onset(results, audio_wav)
 
     before_merge = len(results)
     results = merge_short_segments(results)
@@ -1573,7 +1764,6 @@ def clean_tts_text(text):
 
 
 def _decode_mp3_to_pcm(raw_mp3, sr_target=24000, af=None, max_dur=None):
-    """Single-subprocess decode straight to float32 numpy array (zero WAV temp files)."""
     cmd = ["ffmpeg", "-v", "error", "-i", raw_mp3]
     if af:
         cmd.extend(["-af", af])
@@ -1590,7 +1780,6 @@ def _decode_mp3_to_pcm(raw_mp3, sr_target=24000, af=None, max_dur=None):
 
 
 async def tts_one(text, out_mp3):
-    """Timeout-safe Edge-TTS call (no blocking ffmpeg inside event loop)."""
     clean = clean_tts_text(text)
     if not clean or not SPEAKABLE_RE.search(clean):
         return False
@@ -1629,7 +1818,7 @@ async def _tts_batch_async(segments, temp_dir, concurrency=TTS_CONCURRENCY):
         if abort_tts:
             results[idx] = ""
             return
-        if not SPEAKABLE_RE.search(clean_tts_text(text)):
+        if not text or not SPEAKABLE_RE.search(clean_tts_text(text)):
             results[idx] = ""
             done += 1
             if done % 100 == 0 or done == total:
@@ -1678,13 +1867,16 @@ def _fit_one_clip(args):
         if start_t >= total_dur - 0.08 or end_t <= start_t + 0.08:
             return j, 0, None
 
-        raw_slot_dur = max(0.20, end_t - start_t)
+        raw_slot_dur = max(0.18, end_t - start_t)
         if next_start is not None:
             allowed_until_next = next_start - start_t - 0.04
-            max_slot_dur = min(raw_slot_dur + 0.35, allowed_until_next)
-            max_slot_dur = max(0.25, min(max_slot_dur, total_dur - start_t - 0.05))
+            if allowed_until_next <= 0.15:
+                max_slot_dur = max(0.12, min(raw_slot_dur, total_dur - start_t - 0.05))
+            else:
+                max_slot_dur = min(raw_slot_dur + 0.30, allowed_until_next)
+                max_slot_dur = max(0.15, min(max_slot_dur, total_dur - start_t - 0.05))
         else:
-            max_slot_dur = max(0.20, total_dur - start_t - 0.10)
+            max_slot_dur = max(0.18, total_dur - start_t - 0.10)
 
         clip = _decode_mp3_to_pcm(raw_mp3, sr_target=sr_target)
         if clip is None or len(clip) == 0:
@@ -1765,7 +1957,7 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
 
     np.clip(timeline, -0.98, 0.98, out=timeline)
     sf.write(out_wav, timeline, sr_target, subtype="PCM_16")
-    print(f"[TTS Summary] OK: {tts_ok_count}, Failed/Silent: {tts_fail_count}")
+    print(f"[TTS Summary] OK: {tts_ok_count}, Failed/Skipped: {tts_fail_count}")
     if num_segs >= 10 and tts_ok_count == 0:
         raise RuntimeError("Edge-TTS failed for ALL lines (possible IP block or network outage).")
 
@@ -2004,27 +2196,71 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     temp_dir = os.path.join(part_dir, "tmp_segs")
     os.makedirs(temp_dir, exist_ok=True)
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    total_dur = get_duration(part_mp4)
+
+    fmt_dur = get_duration(part_mp4)
+    v_start = get_stream_start_time(part_mp4, "v:0")
+    a_start = get_stream_start_time(part_mp4, "a:0")
+    v_dur = get_stream_duration(part_mp4, "v:0") or fmt_dur
+    av_offset = a_start - v_start
     video_has_audio = has_audio_stream(part_mp4)
-    print(f"=== START PART {part_num}/{total_parts} ({total_dur / 60:.1f} min, audio={video_has_audio}) ===")
+
+    print(
+        f"=== START PART {part_num}/{total_parts} "
+        f"({v_dur / 60:.1f} min, audio={video_has_audio}, "
+        f"v_start={v_start:.3f}s, a_start={a_start:.3f}s, av_offset={av_offset:+.3f}s) ==="
+    )
 
     if not video_has_audio:
         raise RuntimeError("Input video has no audio track to dub.")
 
-    # Stage 1: Whisper Transcription
+    # Stage 1: Demucs FIRST (when USE_SEPARATOR=1) so Chinese voices are stripped
+    # from BGM/fighting AND Whisper listens strictly to isolated pure Chinese speech!
+    bg_source = None
+    whisper_wav = ""
+    is_isolated_vocals = False
+
+    if USE_SEPARATOR:
+        try:
+            t0 = time.time()
+            bg_source, whisper_wav = separate_audio_with_demucs(
+                part_mp4, part_dir, av_offset=av_offset, target_dur=v_dur
+            )
+            is_isolated_vocals = True
+            print(
+                f"[Stage Time] Demucs done in {(time.time() - t0) / 60:.1f} min "
+                f"(clean fighting/BGM saved, pure vocals ready for Whisper)"
+            )
+        except TimeoutError:
+            raise
+        except Exception as e:
+            warn_msg = (
+                f"[Separator Error] Demucs failed: {e}\n"
+                f"Muting original Chinese background completely so ZERO Chinese voice leaks!"
+            )
+            print(warn_msg)
+            with open(os.path.join(OUTPUT_DIR, f"demucs_warning_part_{part_num}.txt"), "w", encoding="utf-8") as wf:
+                wf.write(warn_msg)
+            bg_source = None
+            whisper_wav = ""
+            is_isolated_vocals = False
+
+    if not whisper_wav:
+        whisper_wav = os.path.join(part_dir, "orig_full.wav")
+        sync_af = build_sync_audio_filter(av_offset, v_dur, sr=16000, channels=1)
+        run_cmd(["ffmpeg", "-y", "-i", part_mp4, "-vn", "-af", sync_af, "-ac", "1", "-ar", "16000", whisper_wav], timeout=300)
+
+    # Stage 2: Whisper Transcription (word_timestamps=True + vocals-only onset snap!)
     set_status("whisper", f"part {part_num}")
     t0 = time.time()
-    full_orig_wav = os.path.join(part_dir, "orig_full.wav")
-    run_cmd(["ffmpeg", "-y", "-i", part_mp4, "-vn", "-ac", "1", "-ar", "16000", full_orig_wav], timeout=300)
-    raw_segs = transcribe_with_whisper(full_orig_wav, total_dur)
-    if os.path.exists(full_orig_wav):
-        os.remove(full_orig_wav)
+    raw_segs = transcribe_with_whisper(whisper_wav, v_dur, is_isolated_vocals=is_isolated_vocals)
+    if os.path.exists(whisper_wav):
+        os.remove(whisper_wav)
     raw_path = os.path.join(OUTPUT_DIR, f"raw_segments_{TARGET_LANG}_part_{part_num}.json")
     with open(raw_path, "w", encoding="utf-8") as f:
         json.dump(raw_segs, f, ensure_ascii=False, indent=2)
     print(f"[Stage Time] Whisper done in {(time.time() - t0) / 60:.1f} min (saved {raw_path})")
 
-    # Stage 2: Glossary
+    # Stage 3: Glossary
     set_status("glossary", f"part {part_num}")
     t0 = time.time()
     glossary = build_story_glossary(raw_segs)
@@ -2033,7 +2269,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
         json.dump(glossary, f, ensure_ascii=False, indent=2)
     print(f"Saved locked glossary: {glossary_path} ({(time.time() - t0):.1f}s)")
 
-    # Stage 3: Translation
+    # Stage 4: Translation
     set_status("translation", f"part {part_num}")
     t0 = time.time()
     script_path = os.path.join(OUTPUT_DIR, f"dubbed_script_{TARGET_LANG}_part_{part_num}.json")
@@ -2045,54 +2281,46 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     print(f"[Stage Time] Translation done in {(time.time() - t0) / 60:.1f} min (saved {script_path})")
 
     sample_script = " ".join([s["text"] for s in translated_segs[:80] if s.get("text")])
-    chapters_text = build_chapters(translated_segs, total_dur)
+    chapters_text = build_chapters(translated_segs, v_dur)
 
-    # Stage 4: Edge-TTS & Sample-Accurate Timeline
+    # Stage 5: Edge-TTS & Sample-Accurate Timeline
     set_status("tts", f"part {part_num}")
     t0 = time.time()
     merged_audio = os.path.join(part_dir, "merged_dub.wav")
-    build_synced_audio_track(translated_segs, total_dur, merged_audio, temp_dir)
+    build_synced_audio_track(translated_segs, v_dur, merged_audio, temp_dir)
     shutil.rmtree(temp_dir, ignore_errors=True)
     print(f"[Stage Time] Edge-TTS & timeline done in {(time.time() - t0) / 60:.1f} min")
 
-    # Stage 5: Optional Demucs BGM Separation
-    bg_source = part_mp4
-    if KEEP_ORIG_AUDIO and BG_VOLUME > 0 and USE_SEPARATOR:
-        try:
-            t0 = time.time()
-            bg_source = separate_instrumental_audio(part_mp4, part_dir)
-            print(f"Using separated instrumental audio: {bg_source} ({(time.time() - t0) / 60:.1f} min)")
-        except TimeoutError:
-            raise
-        except Exception as e:
-            print(f"[Separator Warning] Falling back to original audio: {e}")
-            bg_source = part_mp4
-
-    # Stage 6: Audio Mix & Fast Video Mux (-c:v copy)
+    # Stage 6: Clean Audio Mix & PTS-Matched Video Mux
+    # STRICT GUARANTEE: bg_source is ONLY Demucs no_vocals.wav (fighting/BGM, ZERO Chinese speech) OR None!
     set_status("muxing", f"part {part_num}")
     main_dub_mp4 = os.path.join(part_dir, f"main_part_{part_num}.mp4")
-    if KEEP_ORIG_AUDIO and BG_VOLUME > 0:
-        if bg_source != part_mp4:
-            inputs = ["-i", part_mp4, "-i", bg_source, "-i", merged_audio]
-            bg_in, dub_in = "1:a", "2:a"
-        else:
-            inputs = ["-i", part_mp4, "-i", merged_audio]
-            bg_in, dub_in = "0:a", "1:a"
+    v_delay_ms = int(round(v_start * 1000.0)) if v_start > 0.015 else 0
+    delay_suffix = f",adelay={v_delay_ms}:all=1" if v_delay_ms >= 15 else ""
+    out_t = f"{v_dur + max(0.0, v_start):.3f}"
+    pad_trim = f"aresample=44100,aformat=channel_layouts=stereo,apad=whole_dur={v_dur:.4f},atrim=0:{v_dur:.4f},asetpts=PTS-STARTPTS"
 
-        pad_trim = f"aresample=44100,aformat=channel_layouts=stereo,apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS"
+    if bg_source and os.path.exists(bg_source) and BG_VOLUME > 0:
+        inputs = ["-i", part_mp4, "-i", bg_source, "-i", merged_audio]
+        bg_in, dub_in = "1:a", "2:a"
         if USE_AUTO_DUCKING:
-            print("Mixing audio with Auto Ducking (sidechaincompress + limiter)...")
+            print(
+                f"Mixing CLEAN Demucs BGM/Fighting (vol={BG_VOLUME}) + {TARGET_LANG.upper()} dub "
+                f"(vol={DUB_VOLUME}, auto-ducking=strong, v_delay={v_delay_ms}ms)..."
+            )
             filter_complex = (
                 f"[{bg_in}]{pad_trim},volume={BG_VOLUME}[bg];"
                 f"[{dub_in}]{pad_trim},volume={DUB_VOLUME},asplit=2[dub_sc][dub_mix];"
-                f"[bg][dub_sc]sidechaincompress=threshold=0.025:ratio=10:attack=15:release=280[bg_duck];"
-                f"[bg_duck][dub_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[outa]"
+                f"[bg][dub_sc]sidechaincompress=threshold=0.015:ratio=14:attack=5:release=260[bg_duck];"
+                f"[bg_duck][dub_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+                f"alimiter=limit=0.95{delay_suffix}[outa]"
             )
         else:
             filter_complex = (
                 f"[{bg_in}]{pad_trim},volume={BG_VOLUME}[bg];"
                 f"[{dub_in}]{pad_trim},volume={DUB_VOLUME}[dub];"
-                f"[bg][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[outa]"
+                f"[bg][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+                f"alimiter=limit=0.95{delay_suffix}[outa]"
             )
         run_cmd([
             "ffmpeg", "-y",
@@ -2104,28 +2332,34 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
             "-c:a", "aac",
             "-b:a", "192k",
             "-movflags", "+faststart",
-            "-t", f"{total_dur:.3f}",
+            "-t", out_t,
             main_dub_mp4,
         ], timeout=600)
     else:
+        print(
+            f"Muxing PURE {TARGET_LANG.upper()} dub ONLY (original Chinese track MUTED, v_delay={v_delay_ms}ms)..."
+        )
+        filter_complex = (
+            f"[1:a]{pad_trim},volume={DUB_VOLUME},alimiter=limit=0.95{delay_suffix}[outa]"
+        )
         run_cmd([
             "ffmpeg", "-y",
             "-i", part_mp4,
             "-i", merged_audio,
+            "-filter_complex", filter_complex,
             "-map", "0:v:0",
-            "-map", "1:a:0",
+            "-map", "[outa]",
             "-c:v", "copy",
             "-c:a", "aac",
             "-b:a", "192k",
             "-movflags", "+faststart",
-            "-t", f"{total_dur:.3f}",
+            "-t", out_t,
             main_dub_mp4,
         ], timeout=600)
 
-    # Free intermediate audio immediately
     if os.path.exists(merged_audio):
         os.remove(merged_audio)
-    if bg_source != part_mp4 and os.path.exists(bg_source):
+    if bg_source and os.path.exists(bg_source):
         os.remove(bg_source)
 
     # Stage 7: Optional Intro/Outro + Metadata + Thumbnail
@@ -2161,7 +2395,8 @@ def main():
         print(
             f"[Config] PART_MIN={PART_MINUTES}, WHISPER={WHISPER_MODEL_SIZE} "
             f"(beam={WHISPER_BEAM_SIZE}, word_ts={WORD_TIMESTAMPS}), "
-            f"SEP={USE_SEPARATOR}, MAX_RUNTIME_MIN={MAX_RUNTIME_MIN}"
+            f"SEP={USE_SEPARATOR}, KEEP_BG={KEEP_ORIG_AUDIO}, BG_VOL={BG_VOLUME}, "
+            f"SKIP_UNTRANSLATED={SKIP_UNTRANSLATED_TTS}, MAX_RUNTIME_MIN={MAX_RUNTIME_MIN}"
         )
         print(
             f"[Keys Loaded] GEMINI={bool(GEMINI_API_KEY)}, GROQ={bool(GROQ_API_KEY)}, "
@@ -2203,6 +2438,8 @@ def main():
                     "-ss", str(start_s),
                     "-t", str(dur_s),
                     "-i", raw_video,
+                    "-map", "0:v:0",
+                    "-map", "0:a:0",
                     "-c", "copy",
                     "-avoid_negative_ts", "make_zero",
                     part_mp4,
