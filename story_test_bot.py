@@ -45,15 +45,15 @@ START_PART = max(1, int(os.environ.get("START_PART", "1")))
 MAX_PARTS_PER_RUN = 1  # Har run mein 1 part (6 ghante ke andar safe finish)
 
 PART_SEC = 3600        # 1 hour per part
-MAX_ATEMPO = float(os.environ.get("MAX_ATEMPO", "1.75"))
+MAX_ATEMPO = float(os.environ.get("MAX_ATEMPO", "1.85"))
 TTS_CONCURRENCY = max(1, min(4, int(os.environ.get("TTS_CONCURRENCY", "2"))))
 KEEP_ORIG_AUDIO = os.environ.get("KEEP_ORIG_AUDIO", "1").strip() == "1"
 USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "0").strip() == "1"
-USE_INTRO_OUTRO = os.environ.get("USE_INTRO_OUTRO", "1").strip() == "1"
+USE_INTRO_OUTRO = os.environ.get("USE_INTRO_OUTRO", "0").strip() == "1"
 USE_AUTO_DUCKING = os.environ.get("USE_AUTO_DUCKING", "1").strip() == "1"
 DEMUCS_MODEL = os.environ.get("DEMUCS_MODEL", "htdemucs").strip()
 BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.22" if KEEP_ORIG_AUDIO else "0.0"))
-DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.6"))
+DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.65"))
 SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "0").strip() == "1"
 
 WORK_DIR = "work_dub"
@@ -83,7 +83,7 @@ GEMINI_LAST_ERROR = ""
 TRANSLATION_CACHE = {}
 FALLBACK_ERROR_LOGGED = False
 
-# Fixed Intro/Outro copy (visual text kept ASCII for crisp DejaVu font rendering)
+# Optional Intro/Outro copy (off by default via USE_INTRO_OUTRO="0")
 FIXED_INTRO_TITLE = "AI DUBBED DISCLAIMER"
 FIXED_INTRO_SUB = "Like, Subscribe & Comment your feedback\nif any improvement is needed!"
 FIXED_INTRO_VOICE_EN = (
@@ -106,6 +106,12 @@ FIXED_OUTRO_VOICE_HI = (
 )
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+PURE_NUM_RE = re.compile(r"^[\d\s.,!?:;\-]+$")
+GLOSSARY_KEYWORDS = (
+    "长老", "宗", "门", "派", "家", "师", "叔", "哥", "姐", "弟", "妹",
+    "小", "老", "坊", "殿", "房", "院", "丹", "草", "佩", "气", "管事",
+    "化名", "毒", "机油", "煤气", "减压",
+)
 
 
 def has_cjk(text):
@@ -114,6 +120,11 @@ def has_cjk(text):
 
 def _norm_text(s):
     return re.sub(r"[^a-z0-9\u0900-\u097f\u4e00-\u9fff]+", "", (s or "").lower()).strip()
+
+
+def max_words_for_dur(dur):
+    rate = 2.6 if TARGET_LANG == "en" else 2.3
+    return max(2, int(round(max(0.5, float(dur)) * rate)))
 
 
 def save_failure_diagnostics(stage, exc):
@@ -470,21 +481,44 @@ def call_multi_ai_text(prompt, timeout=90):
 
 
 def build_story_glossary(segments):
-    """Extract and lock character names and domain terms across the entire video."""
+    """Prioritize character names, elder titles, sects, and key terms across the entire video."""
     glossary = {"characters": {}, "terms": {}}
     if not segments:
         return glossary
 
-    step = max(1, len(segments) // 180)
-    sampled = [s["src_text"] for s in segments[::step] if s.get("src_text")]
-    sample_text = "\n".join(sampled)[:8500]
+    # Pick keyword-rich lines first (so Elder Li, Elder Zhang, Xiao Ya, Alchemy Hall, etc. are never missed)
+    picked_indices = []
+    seen_idx = set()
+    for i, s in enumerate(segments):
+        txt = s.get("src_text") or ""
+        if any(k in txt for k in GLOSSARY_KEYWORDS):
+            picked_indices.append(i)
+            seen_idx.add(i)
+
+    # Fill remainder with evenly sampled lines across start/middle/end
+    step = max(1, len(segments) // 160)
+    for i in range(0, len(segments), step):
+        if i not in seen_idx:
+            picked_indices.append(i)
+            seen_idx.add(i)
+
+    picked_indices.sort()
+    # Cap while preserving coverage across full runtime
+    if len(picked_indices) > 220:
+        stride = len(picked_indices) / 220.0
+        picked_indices = [picked_indices[int(k * stride)] for k in range(220)]
+
+    sampled = [segments[i]["src_text"] for i in picked_indices if segments[i].get("src_text")]
+    sample_text = "\n".join(sampled)[:9500]
     lang_name = "English" if TARGET_LANG == "en" else "simple everyday spoken Hindi (Devanagari)"
 
     prompt = f"""
-Analyze this video transcript excerpt and build a consistent translation glossary in {lang_name}.
+Analyze this video transcript excerpt and build a strictly consistent translation glossary in {lang_name}.
 Extract:
-1. "characters": every recurring person/family/clan/title name with ONE fixed spelling (e.g. "陈厚年": "Chen Hounian", "老田": "Old Tian", "小四": "Xiaosi", "罗家": "Luo family"). Never westernize names (do NOT turn 老田 into Old John, do NOT turn 罗家 into law family).
-2. "terms": key objects, cultivation/cooking/equipment/action terms that must be translated accurately and consistently (e.g. "机油": "engine oil" NOT soy sauce, "减压阀"/"压煤气"/"压势器": "gas regulator", "腥味": "raw meat/gamey smell" for meat/chicken or "fishy smell" only for fish, "火小了": "the fire is low").
+1. "characters": every recurring person, sibling, elder, sect, family, clan, or title with ONE fixed spelling across the entire story:
+   - e.g. "李长老": "Elder Li" (NEVER "Elderly"!), "张长老": "Elder Zhang" (NEVER "Elder Bing"/"Elder Jong"), "小雅": "Xiao Ya" (NEVER "Sharp"/"Xiao Ying"), "陈默": "Chen Mo", "老田": "Old Tian" (NEVER "Old John"), "罗家": "Luo family" (NEVER "law family"), "青霄剑宗": "Qingxiao Sword Sect".
+2. "terms": key cultivation, drama, cooking, or equipment terms that must be translated accurately and consistently:
+   - e.g. "内门": "Inner Sect" (NEVER "intersect"), "外门": "Outer Sect", "丹房": "Alchemy Hall" (NEVER "prescription"), "废药园": "Waste Herb Garden", "敛气佩": "Qi-concealing pendant", "炼气": "Qi Refining", "凝气草": "Qi-Condensing Grass", "化名": "alias" (NEVER "flower name"), "风声太紧": "things are too hot" (NEVER "Tai Chi"), "木秀于林，风必摧之": "tall trees catch the wind", "机油": "engine oil" (NEVER "soy sauce"), "减压阀"/"压煤气": "gas regulator", "火小了": "the fire is low".
 
 Transcript excerpt:
 {sample_text}
@@ -519,7 +553,6 @@ Return STRICT JSON object ONLY:
             glossary["characters"].update({str(k): str(v) for k, v in extra["characters"].items()})
         if isinstance(extra.get("terms"), dict):
             glossary["terms"].update({str(k): str(v) for k, v in extra["terms"].items()})
-        # Also allow flat {"原文": "Fixed"} overrides
         for k, v in extra.items():
             if k not in ("characters", "terms") and isinstance(v, str):
                 glossary["terms"][str(k)] = v
@@ -527,16 +560,30 @@ Return STRICT JSON object ONLY:
     return glossary
 
 
-def format_glossary_block(glossary):
+def format_glossary_block(glossary, batch_texts=None):
+    """Always include EVERY glossary entry appearing in the current batch, plus top recurring entries."""
     if not glossary:
         return "None."
-    lines = []
     chars = glossary.get("characters") or {}
     terms = glossary.get("terms") or {}
-    if chars:
-        lines.append("Locked names: " + "; ".join(f"{k}={v}" for k, v in list(chars.items())[:45]))
-    if terms:
-        lines.append("Locked terms: " + "; ".join(f"{k}={v}" for k, v in list(terms.items())[:45]))
+    joined = "\n".join(batch_texts or [])
+
+    def pick(d, limit):
+        matched, others = [], []
+        for k, v in d.items():
+            if joined and k in joined:
+                matched.append(f"{k}={v}")
+            else:
+                others.append(f"{k}={v}")
+        return matched + others[:max(0, limit - len(matched))]
+
+    lines = []
+    c_list = pick(chars, 35)
+    t_list = pick(terms, 35)
+    if c_list:
+        lines.append("Locked names: " + "; ".join(c_list))
+    if t_list:
+        lines.append("Locked terms: " + "; ".join(t_list))
     return "\n".join(lines) if lines else "None."
 
 
@@ -545,24 +592,23 @@ def get_translation_rules():
         return (
             "1. Use simple, natural everyday spoken Hindi (NOT heavy/pure Sanskritized Hindi).\n"
             "2. Keep Chinese currency consistently as 'युआन' (yuan). NEVER convert to dollars, bucks, or cents.\n"
-            "3. Keep character names and family names consistent with the glossary (never westernize names or invent names).\n"
-            "4. Translate meaning accurately from context: e.g. 机油=इंजन ऑयल (not soy sauce), 火小了=आग धीमी है (not lit), 腥味 on chicken/meat=कच्चे मीट की गंध (not fishy unless fish), 减压阀/压煤气=गैस रेगुलेटर.\n"
-            "5. Keep cultivation/donghua terms like Dou Qi, Qi, sect, master easy to understand.\n"
-            "6. Never repeat a previous line's translation for a different source line. Match pronouns (he/she/I/you) accurately.\n"
-            "7. Make each line short and punchy so it fits comfortably inside its 'dur' seconds."
+            "3. Keep ALL character names, elder titles, and sect/family names strictly identical to the glossary throughout the whole video.\n"
+            "4. Translate meaning and idioms accurately from context: e.g. 丹房=कीमिया कक्ष/पिल रूम, 内门=इनर सेक्ट, 化名=नकली नाम, 风声太紧=माहौल बहुत गर्म है, 机油=इंजन ऑयल, 火小了=आग धीमी है, 减压阀/压煤气=गैस रेगुलेटर, 腥味 on meat=कच्चे मीट की गंध.\n"
+            "5. Never repeat a previous line's translation for a different source line. Match pronouns (he/she/I/you) accurately.\n"
+            "6. OBEY max_words strictly so every dubbed line finishes cleanly inside its scene before the next cut."
         )
     return (
         "1. Use short, natural, punchy spoken English suitable for drama/anime/donghua dubbing.\n"
         "2. Keep Chinese currency consistently as 'yuan'. NEVER convert yuan/kuai into dollars, bucks, USD, or cents.\n"
-        "3. Keep character names and family names strictly locked to the glossary (never westernize names like Old Tian->Old John, Luo family->law family, and NEVER invent extra names not in the source).\n"
-        "4. Translate exact real-world meaning from context: e.g. 机油='engine oil' (NOT soy sauce), 火小了='the fire is low/weak' (NOT 'it's lit'), 腥味 on chicken/meat='gamey/raw smell' (NOT fishy unless it is fish), 减压阀/压煤气/压势器='gas regulator' (NOT 'gas tank swapped').\n"
-        "5. Never repeat a previous line's translation for a different source line. Preserve accurate pronouns (I/you/he/she) and grammar (e.g. 'Who dares...').\n"
-        "6. Keep every line concise so it fits comfortably inside its 'dur' seconds."
+        "3. Keep ALL character names, elder titles, and sect/family names strictly locked to the glossary throughout the whole video (e.g. 李长老='Elder Li' NEVER 'Elderly', 张长老='Elder Zhang', 小雅='Xiao Ya' NEVER 'Sharp'/'Xiao Ying', 老田='Old Tian', 罗家='Luo family'). NEVER invent extra names.\n"
+        "4. Translate exact real-world meaning & idioms from context: e.g. 内门='Inner Sect' (NEVER 'intersect'), 丹房='Alchemy Hall' (NEVER 'prescription'), 化名='alias' (NEVER 'flower name'), 风声太紧='things are too hot' (NEVER 'Tai Chi'), 木秀于林风必摧之='tall trees catch the wind', 凑够钱了='gathered enough money', 哥活下去='Brother, live on!', 哼='Hmph.', 机油='engine oil' (NOT soy sauce), 火小了='the fire is low', 减压阀/压煤气='gas regulator', 腥味 on meat='gamey/raw smell'.\n"
+        "5. Never repeat a previous line's translation for a different source line. Preserve accurate pronouns (I/you/he/she) and clean grammar (e.g. 'Who dares...', 'threat' not 'thread').\n"
+        "6. OBEY max_words strictly so every dubbed line finishes cleanly inside its scene before the next cut."
     )
 
 
 def enforce_translation_rules(src, text):
-    """Deterministic cleanup for currency consistency (yuan/युआन) and stray whitespace."""
+    """Deterministic cleanup for currency, known mis-translations, and stutter artifacts."""
     out = re.sub(r"\s+", " ", (text or "")).strip()
     if not out:
         return ""
@@ -583,7 +629,18 @@ def enforce_translation_rules(src, text):
             out = re.sub(r"डॉलर", "युआन", out)
             if not src_has_small_unit:
                 out = re.sub(r"सेंट", "युआन", out)
-    return out.strip()
+    if TARGET_LANG == "en":
+        if "李长老" in src_s:
+            out = re.sub(r"\belderly\b", "Elder Li", out, flags=re.IGNORECASE)
+        if "内门" in src_s:
+            out = re.sub(r"\bintersect\b", "Inner Sect", out, flags=re.IGNORECASE)
+        if "丹房" in src_s:
+            out = re.sub(r"\b(?:the\s+)?prescription\b", "the Alchemy Hall", out, flags=re.IGNORECASE)
+        if any(k in src_s for k in ("隐患", "威胁", "放过")):
+            out = re.sub(r"\bthread\b", "threat", out, flags=re.IGNORECASE)
+        # Remove accidental single-letter stutter like "E Elder"
+        out = re.sub(r"\b([b-hj-zB-HJ-Z])[\s-]+(?=\1[a-z]{2,}\b)", "", out)
+    return re.sub(r"\s+", " ", out).strip()
 
 
 def translate_fallback_line(src_text):
@@ -592,7 +649,7 @@ def translate_fallback_line(src_text):
     txt = (src_text or "").strip()
     if not txt:
         return ""
-    if txt in TRANSLATION_CACHE:
+    if txt in TRANSLATION_CACHE and not has_cjk(TRANSLATION_CACHE[txt]):
         return TRANSLATION_CACHE[txt]
 
     target = "en" if TARGET_LANG == "en" else "hi"
@@ -644,6 +701,7 @@ def translate_single_line_with_retry(
             return cached, "cache"
 
     lang_name = "English" if TARGET_LANG == "en" else "simple everyday spoken Hindi"
+    max_words = max_words_for_dur(dur)
     extra_guard = ""
     if forbidden_text:
         extra_guard = (
@@ -653,9 +711,9 @@ def translate_single_line_with_retry(
 
     prompt = (
         f"Translate the CURRENT dialogue line into ONE short, natural {lang_name} dub line "
-        f"(must fit in {dur:.1f}s).\n"
+        f"(must fit in {dur:.1f}s, MAXIMUM {max_words} words).\n"
         f"{get_translation_rules()}\n\n"
-        f"Glossary:\n{format_glossary_block(glossary)}\n\n"
+        f"Glossary:\n{format_glossary_block(glossary, [prev_src, src_text, next_src])}\n\n"
         f"Context (do NOT translate these, use for meaning only):\n"
         f"- Previous line: {prev_src or '(none)'} -> {prev_dub or '(none)'}\n"
         f"- Next line: {next_src or '(none)'}\n"
@@ -682,8 +740,8 @@ def translate_single_line_with_retry(
     return "", "failed"
 
 
-def refine_segment_from_words(seg, max_seg_dur=9.0, pause_split_sec=0.55):
-    """Tighten Whisper segment timestamps using word_timestamps and split long multi-clause segments."""
+def refine_segment_from_words(seg, max_seg_dur=7.5, pause_split_sec=0.45):
+    """Tighten Whisper segment timestamps using word_timestamps and split long segments at pauses."""
     words = list(getattr(seg, "words", None) or [])
     if not words:
         txt = (seg.text or "").strip()
@@ -707,7 +765,7 @@ def refine_segment_from_words(seg, max_seg_dur=9.0, pause_split_sec=0.55):
             cur_dur = float(w.end) - float(cur_words[0].start)
             prev_txt = (prev_w.word or "").strip()
             ends_sentence = any(prev_txt.endswith(p) for p in ("。", "！", "？", ".", "!", "?", "；", ";"))
-            if (gap >= pause_split_sec) or (ends_sentence and cur_dur >= 1.2) or (cur_dur >= max_seg_dur and gap >= 0.15):
+            if (gap >= pause_split_sec) or (ends_sentence and cur_dur >= 1.1) or (cur_dur >= max_seg_dur and gap >= 0.12):
                 groups.append(cur_words)
                 cur_words = []
         cur_words.append(w)
@@ -733,7 +791,7 @@ def transcribe_with_whisper(audio_wav):
     global DETECTED_SRC_LANG
     model = get_whisper_model()
     lang_arg = None if SRC_LANG == "auto" else SRC_LANG
-    init_prompt = "以下是普通话句子，请使用准确的标点符号。" if SRC_LANG == "zh" else None
+    init_prompt = "以下是清晰的普通话对白，请准确识别人名、称呼和标点符号。" if SRC_LANG == "zh" else None
 
     print(
         f"Transcribing with faster-whisper ({WHISPER_MODEL_SIZE}, "
@@ -743,10 +801,13 @@ def transcribe_with_whisper(audio_wav):
         audio_wav,
         language=lang_arg,
         beam_size=5,
+        best_of=5,
+        temperature=(0.0, 0.2, 0.4),
         vad_filter=False,
         word_timestamps=True,
         condition_on_previous_text=False,
         no_speech_threshold=0.6,
+        log_prob_threshold=-1.0,
         compression_ratio_threshold=2.2,
         initial_prompt=init_prompt,
     )
@@ -756,34 +817,58 @@ def transcribe_with_whisper(audio_wav):
     results = []
     last_norm = ""
     last_end = -10.0
+    dropped_hallucinations = 0
 
     for seg in segments:
+        no_sp = float(getattr(seg, "no_speech_prob", 0.0))
+        avg_lp = float(getattr(seg, "avg_logprob", 0.0))
+        raw_txt = (getattr(seg, "text", "") or "").strip()
+        seg_dur = max(0.0, float(seg.end) - float(seg.start))
+
+        # Drop silent/music hallucinations (e.g. random "21" during fight scenes)
+        if not raw_txt:
+            continue
+        if no_sp > 0.70 and avg_lp < -0.95:
+            dropped_hallucinations += 1
+            continue
+        if PURE_NUM_RE.match(raw_txt) and seg_dur < 1.2 and avg_lp < -0.5:
+            dropped_hallucinations += 1
+            continue
+
         pieces = refine_segment_from_words(seg)
         for p in pieces:
             txt = p["src_text"]
             norm = _norm_text(txt)
             if not norm:
                 continue
-            # Only drop immediate hallucinated duplicates, never genuine lines later in the video
             if norm == last_norm and (p["start"] - last_end) < 0.6:
                 continue
             last_norm = norm
             last_end = p["end"]
             results.append(p)
 
-    print(f"Detected {len(results)} tightly-timed speech segments.")
+    print(
+        f"Detected {len(results)} tightly-timed speech segments "
+        f"(dropped {dropped_hallucinations} noise/hallucinations)."
+    )
     return results
 
 
 def translate_batch_multi_ai(batch_segments, glossary, prev_context):
     lang_name = "English" if TARGET_LANG == "en" else "simple everyday spoken Hindi"
     items = [
-        {"id": i, "dur": round(max(0.4, s["end"] - s["start"]), 2), "text": s["src_text"]}
+        {
+            "id": i,
+            "dur": round(max(0.4, s["end"] - s["start"]), 2),
+            "max_words": max_words_for_dur(s["end"] - s["start"]),
+            "text": s["src_text"],
+        }
         for i, s in enumerate(batch_segments)
     ]
     ctx_lines = "\n".join(
         f"- {c['src_text']} => {c['text']}" for c in prev_context[-3:]
     ) or "(start of video)"
+    batch_texts = [s["src_text"] for s in batch_segments]
 
     prompt = f"""
 You are a professional drama/donghua dubbing translator translating into {lang_name}.
@@ -791,12 +876,12 @@ Follow these rules strictly:
 {get_translation_rules()}
 
 Locked Story Glossary:
-{format_glossary_block(glossary)}
+{format_glossary_block(glossary, batch_texts)}
 
 Previous context (do NOT include these in output, use for continuity/pronouns only):
 {ctx_lines}
 
-Input JSON (translate EVERY item accurately with its EXACT matching "id" — never shift or repeat another line):
+Input JSON (translate EVERY item accurately with its EXACT matching "id", staying within "max_words"):
 {json.dumps(items, ensure_ascii=False)}
 
 Return STRICT JSON array ONLY with the SAME "id" values:
@@ -862,7 +947,7 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE):
             cand = enforce_translation_rules(src, mapping.get(local_i, ""))
             is_bad = (not cand) or has_cjk(cand)
 
-            # Duplicate-line detector (catches LLM ID-shift/repeat errors like 17:12-17:16)
+            # Duplicate-line detector (catches LLM ID-shift/repeat errors)
             is_dup = False
             if (
                 not is_bad
@@ -1089,13 +1174,22 @@ def make_thumbnail(video_path, hook_text, thumb_prompt, out_jpg):
 
 
 def clean_tts_text(text):
+    """Apply TTS-only pronunciation fixes without altering the saved script."""
     if not text:
         return ""
+    out = text
     if TARGET_LANG == "en":
+        # Avoid spelling out "H-M-P-H"
+        out = re.sub(r"\bh+m+p+h+\b", "Hmm.", out, flags=re.IGNORECASE)
+        out = re.sub(r"\btsk\b", "Tch.", out, flags=re.IGNORECASE)
+        # Prevent "Elder Li" slurring into "Elderly"
+        out = re.sub(r"\bElder\s+Li\b", "Elder Lee", out, flags=re.IGNORECASE)
+        # Consistent pronunciation for "Qi" (avoids "Shi" or "Q-I")
+        out = re.sub(r"\b[Qq]i\b", "Chi", out)
         pattern = r"[^a-zA-Z0-9.,!?'\"\-\s]"
     else:
         pattern = r"[^\u0900-\u097F\u0964\u0965a-zA-Z0-9.,!?'\"\-\s]"
-    return re.sub(r"\s+", " ", re.sub(pattern, " ", text)).strip()
+    return re.sub(r"\s+", " ", re.sub(pattern, " ", out)).strip()
 
 
 async def tts_one(text, out_mp3):
@@ -1133,7 +1227,7 @@ async def _tts_batch_async(segments, temp_dir, concurrency=TTS_CONCURRENCY):
 
 
 def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
-    """Sample-accurate numpy timeline builder — zero cumulative sync drift across 1-2 hour videos."""
+    """Sample-accurate numpy timeline builder — zero sync drift, no spillover into next scenes."""
     sr_target = 24000
     total_samples = max(1, int(math.ceil(total_dur * sr_target)))
     timeline = np.zeros(total_samples, dtype=np.float32)
@@ -1148,6 +1242,7 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
 
     tts_ok_count = 0
     tts_fail_count = 0
+    num_segs = len(segments)
 
     for j, seg in enumerate(segments):
         raw_mp3 = mp3_map.get(j, "")
@@ -1157,18 +1252,20 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
 
         start_t = max(0.0, float(seg["start"]))
         end_t = min(float(seg["end"]), total_dur)
-        if start_t >= total_dur - 0.05 or end_t <= start_t + 0.08:
+        if start_t >= total_dur - 0.08 or end_t <= start_t + 0.08:
             os.remove(raw_mp3)
             continue
 
-        raw_slot_dur = max(0.15, end_t - start_t)
-        next_start = float(segments[j + 1]["start"]) if j + 1 < len(segments) else total_dur
-        # Borrow up to 0.8s of trailing silence before the next line starts (never cascade-push next line)
-        if next_start > start_t + 0.15:
-            max_slot_dur = min(raw_slot_dur + 0.8, max(raw_slot_dur, next_start - start_t - 0.04))
+        raw_slot_dur = max(0.20, end_t - start_t)
+        if j + 1 < num_segs:
+            next_start = float(segments[j + 1]["start"])
+            # Borrow at most 0.35s of silence and never overlap/spill into the next line or scene cut
+            allowed_until_next = next_start - start_t - 0.04
+            max_slot_dur = min(raw_slot_dur + 0.35, allowed_until_next)
+            max_slot_dur = max(0.25, min(max_slot_dur, total_dur - start_t - 0.05))
         else:
-            max_slot_dur = raw_slot_dur
-        max_slot_dur = max(0.15, min(max_slot_dur, total_dur - start_t))
+            # Ensure the very last line completes cleanly before the video ends
+            max_slot_dur = max(0.20, total_dur - start_t - 0.10)
 
         fitted_wav = os.path.join(temp_dir, f"f_{j:05d}.wav")
         try:
@@ -1179,8 +1276,8 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
 
             if tts_dur > max_slot_dur:
                 ratio = min(tts_dur / max_slot_dur, MAX_ATEMPO)
-                fade_st = max(0.0, max_slot_dur - 0.03)
-                af = f"atempo={ratio:.4f},afade=t=out:st={fade_st:.3f}:d=0.03"
+                fade_st = max(0.0, max_slot_dur - 0.04)
+                af = f"atempo={ratio:.4f},afade=t=out:st={fade_st:.3f}:d=0.04"
                 run_cmd([
                     "ffmpeg", "-y", "-i", raw_mp3,
                     "-af", af,
@@ -1534,7 +1631,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
             "-c:a", "aac",
             "-b:a", "192k",
             "-movflags", "+faststart",
-            "-shortest",
+            "-t", f"{total_dur:.3f}",
             main_dub_mp4,
         ])
     else:
@@ -1548,7 +1645,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
             "-c:a", "aac",
             "-b:a", "192k",
             "-movflags", "+faststart",
-            "-shortest",
+            "-t", f"{total_dur:.3f}",
             main_dub_mp4,
         ])
 
