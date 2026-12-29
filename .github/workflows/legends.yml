@@ -1,66 +1,61 @@
-name: Auto Dub Video & Upload
-
-permissions:
-  contents: read
+name: Auto-Dubbing Bot (Clean Fighting Audio + Exact Sync)
 
 on:
   workflow_dispatch:
     inputs:
-      input:
-        description: "Google Drive Video URL"
+      drive_url:
+        description: "Google Drive video link (Anyone with link = Viewer)"
         required: true
         type: string
-      language:
-        description: "Dub Language (en ya hi)"
-        required: false
+      target_lang:
+        description: "Kis bhasha mein dub karna hai? (en / hi)"
+        required: true
         default: "en"
         type: choice
         options:
           - en
           - hi
       src_lang:
-        description: "Original video language (zh = Chinese, auto = detect)"
+        description: "Video ki original bhasha (zh = Chinese, auto = detect)"
         required: false
         default: "zh"
         type: choice
         options:
           - zh
           - auto
-          - en
       whisper_model:
-        description: "Whisper model (base = sabse fast, small = balanced, medium = slow/sharp)"
+        description: "Whisper model (small = accurate sync [recommended], base = faster)"
         required: false
         default: "small"
         type: choice
         options:
           - small
           - base
-          - medium
       part_minutes:
-        description: "Har part kitne minute ka ho (30 = fast & safe, 60 = 1 hour)"
+        description: "Har part kitne minute ka ho (30 = safe with Demucs, 20 = fastest, 45/60 = slow)"
         required: false
-        default: "60"
+        default: "30"
         type: choice
         options:
-          - "60"
-          - "45"
           - "30"
           - "20"
-      use_separator:
-        description: "Demucs se original voice hatani hai? (0 = fast recommended, 1 = clean BGM, slow on CPU)"
-        required: false
-        default: "0"
-        type: choice
-        options:
-          - "0"
-          - "1"
+          - "45"
+          - "60"
       start_part:
-        description: "Kaun sa part chalana hai (1, 2, 3...)"
+        description: "Kaunsa part banana hai? (1, 2, 3...)"
         required: false
         default: "1"
         type: string
-      upload_youtube:
-        description: "YouTube auto-upload try karna hai? (0 = sirf artifact download, 1 = try)"
+      use_separator:
+        description: "Fighting/BGM chahiye? (1 = Chinese voice hatao + fighting rakho [default], 0 = sirf English, BG mute)"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "0"
+      upload_to_youtube:
+        description: "YouTube par upload karna hai? (0 = sirf Artifacts mein save, 1 = YouTube Private upload)"
         required: false
         default: "0"
         type: choice
@@ -69,100 +64,91 @@ on:
           - "1"
 
 jobs:
-  dub_and_upload:
+  dub-video:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 350
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
-      - name: Install system dependencies (FFmpeg)
+      - name: Install system dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1 fonts-dejavu-core
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg fonts-dejavu-core libsndfile1
+          ffmpeg -version | head -n 1
 
-      - name: Install Python dependencies (Fast - no CUDA bloat)
+      - name: Install core Python dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install --no-cache-dir edge-tts gdown requests pillow google-auth google-auth-oauthlib google-api-python-client faster-whisper soundfile numpy
+          pip install --upgrade pip
+          pip install --no-cache-dir \
+            requests numpy soundfile gdown edge-tts faster-whisper Pillow \
+            google-api-python-client google-auth google-auth-httplib2 google-auth-oauthlib
 
       - name: Install Demucs CPU-only (only when use_separator=1)
         if: github.event.inputs.use_separator == '1'
         run: |
-          pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir "torch>=2.3,<2.6" "torchaudio>=2.3,<2.6" --index-url https://download.pytorch.org/whl/cpu
           pip install --no-cache-dir demucs
 
       - name: Verify script & imports
         run: |
           python -m py_compile story_test_bot.py
-          python -c "import edge_tts, faster_whisper, soundfile, numpy, requests; print('DEPS_OK')"
+          python -c "import faster_whisper, edge_tts, gdown, soundfile, numpy; print('CORE_IMPORTS_OK')"
           if [ "${{ github.event.inputs.use_separator }}" = "1" ]; then
-            python -c "import demucs; print('DEMUCS_OK')"
+            python -c "import torch, torchaudio, demucs, demucs.pretrained, demucs.apply; print('DEMUCS_OK', torch.__version__)"
           fi
 
-      - name: Run Dubbing & Upload Bot
+      - name: Run Auto-Dubbing Bot
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
-          GLOSSARY_EXTRA_JSON: ${{ secrets.GLOSSARY_EXTRA_JSON }}
-          UPLOAD_TO_YOUTUBE: ${{ github.event.inputs.upload_youtube }}
-          INPUT: ${{ github.event.inputs.input }}
-          LANGUAGE: ${{ github.event.inputs.language }}
+          PYTHONUNBUFFERED: "1"
+          INPUT: ${{ github.event.inputs.drive_url }}
+          LANGUAGE: ${{ github.event.inputs.target_lang }}
           SRC_LANG: ${{ github.event.inputs.src_lang }}
-          START_PART: ${{ github.event.inputs.start_part }}
+          WHISPER_MODEL: ${{ github.event.inputs.whisper_model }}
+          WHISPER_BEAM_SIZE: "1"
+          WORD_TIMESTAMPS: "1"
           PART_MINUTES: ${{ github.event.inputs.part_minutes }}
-          KEEP_ORIG_AUDIO: "1"
+          START_PART: ${{ github.event.inputs.start_part }}
           USE_SEPARATOR: ${{ github.event.inputs.use_separator }}
+          UPLOAD_TO_YOUTUBE: ${{ github.event.inputs.upload_to_youtube }}
           USE_INTRO_OUTRO: "0"
           USE_AUTO_DUCKING: "1"
           DEMUCS_MODEL: "htdemucs"
-          BG_VOLUME: "0.22"
+          BG_VOLUME: "0.45"
           DUB_VOLUME: "1.65"
           MAX_ATEMPO: "1.85"
           TTS_CONCURRENCY: "4"
           TTS_TIMEOUT_SEC: "20"
           TTS_RETRIES: "2"
-          CMD_TIMEOUT_SEC: "1800"
-          WHISPER_BEAM_SIZE: "1"
-          WORD_TIMESTAMPS: "0"
-          MAX_RUNTIME_MIN: "320"
-          SKIP_UNTRANSLATED_TTS: "0"
           TRANSLATE_BATCH_SIZE: "30"
           TRANSLATE_LINE_RETRIES: "1"
-          WHISPER_MODEL: ${{ github.event.inputs.whisper_model }}
+          SKIP_UNTRANSLATED_TTS: "1"
+          CMD_TIMEOUT_SEC: "1800"
+          MAX_RUNTIME_MIN: "325"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODELS: "gemini-2.5-flash,gemini-2.5-flash-lite"
-          PYTHONUNBUFFERED: "1"
-        run: |
-          python story_test_bot.py
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
+        run: python story_test_bot.py
 
-      - name: Upload dubbed video & thumbnail artifact
+      - name: Upload dubbed video, scripts & logs to Artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dubbed-output-part-${{ github.event.inputs.start_part }}-${{ github.run_id }}
-          path: |
-            work_dub/output/*
-          if-no-files-found: ignore
+          name: dubbed-output-part-${{ github.event.inputs.start_part }}-${{ github.event.inputs.target_lang }}
+          if-no-files-found: warn
           retention-days: 7
-
-      - name: Upload failure diagnostics artifact
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
-        with:
-          name: dub-failure-logs-${{ github.run_id }}
           path: |
+            work_dub/output/
             work_dub/failure_report.json
             work_dub/failure_summary.txt
-          if-no-files-found: ignore
-          retention-days: 7
-
