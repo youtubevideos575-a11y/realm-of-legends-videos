@@ -8,10 +8,11 @@ import shutil
 import asyncio
 import traceback
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+
 import requests
 import numpy as np
 import soundfile as sf
-
 import gdown
 import edge_tts
 from faster_whisper import WhisperModel
@@ -46,7 +47,7 @@ MAX_PARTS_PER_RUN = 1  # Har run mein 1 part (6 ghante ke andar safe finish)
 
 PART_SEC = 3600        # 1 hour per part
 MAX_ATEMPO = float(os.environ.get("MAX_ATEMPO", "1.85"))
-TTS_CONCURRENCY = max(1, min(4, int(os.environ.get("TTS_CONCURRENCY", "2"))))
+TTS_CONCURRENCY = max(1, min(6, int(os.environ.get("TTS_CONCURRENCY", "4"))))
 KEEP_ORIG_AUDIO = os.environ.get("KEEP_ORIG_AUDIO", "1").strip() == "1"
 USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "0").strip() == "1"
 USE_INTRO_OUTRO = os.environ.get("USE_INTRO_OUTRO", "0").strip() == "1"
@@ -72,16 +73,21 @@ VOICE = VOICE_MAP.get(TARGET_LANG, "en-US-ChristopherNeural")
 _env_gemini_models = os.environ.get("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite").strip()
 GEMINI_MODELS = [m.strip() for m in _env_gemini_models.split(",") if m.strip()]
 
-# Retry & Circuit-Breaker Config
-MAX_RETRIES_PER_MODEL = 1
-TRANSLATE_BATCH_SIZE = 14
-TRANSLATE_LINE_RETRIES = max(1, min(3, int(os.environ.get("TRANSLATE_LINE_RETRIES", "2"))))
-GEMINI_COOLDOWN_UNTIL = 0.0
-GEMINI_CONSECUTIVE_429 = 0
-GEMINI_CIRCUIT_OPEN = False
-GEMINI_LAST_ERROR = ""
+# Fast Batch & Circuit-Breaker Config (prevents 429 infinite loops)
+TRANSLATE_BATCH_SIZE = max(10, min(40, int(os.environ.get("TRANSLATE_BATCH_SIZE", "30"))))
+TRANSLATE_LINE_RETRIES = max(1, min(2, int(os.environ.get("TRANSLATE_LINE_RETRIES", "1"))))
+MAX_SINGLE_AI_PER_BATCH = 5
+AI_TIMEOUT_SEC = 60
+
+PROVIDER_STATE = {
+    "gemini": {"cooldown_until": 0.0, "consec_429": 0, "consec_err": 0, "circuit_open": False, "last_error": ""},
+    "groq": {"cooldown_until": 0.0, "consec_429": 0, "consec_err": 0, "circuit_open": False, "last_error": ""},
+    "openrouter": {"cooldown_until": 0.0, "consec_429": 0, "consec_err": 0, "circuit_open": False, "last_error": ""},
+    "cloudflare": {"cooldown_until": 0.0, "consec_429": 0, "consec_err": 0, "circuit_open": False, "last_error": ""},
+    "google_tx": {"cooldown_until": 0.0, "consec_429": 0, "consec_err": 0, "circuit_open": False, "last_error": ""},
+    "mymemory": {"cooldown_until": 0.0, "consec_429": 0, "consec_err": 0, "circuit_open": False, "last_error": ""},
+}
 TRANSLATION_CACHE = {}
-FALLBACK_ERROR_LOGGED = False
 
 # Optional Intro/Outro copy (off by default via USE_INTRO_OUTRO="0")
 FIXED_INTRO_TITLE = "AI DUBBED DISCLAIMER"
@@ -127,6 +133,88 @@ def max_words_for_dur(dur):
     return max(2, int(round(max(0.5, float(dur)) * rate)))
 
 
+def _parse_retry_after(resp):
+    try:
+        ra = (resp.headers.get("Retry-After") or "").strip()
+        if ra.isdigit():
+            return min(float(ra), 60.0)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _provider_has_credentials(name):
+    if name == "gemini":
+        return bool(GEMINI_API_KEY)
+    if name == "groq":
+        return bool(GROQ_API_KEY)
+    if name == "openrouter":
+        return bool(OPENROUTER_API_KEY)
+    if name == "cloudflare":
+        return bool(CF_ACCOUNT_ID and CF_API_TOKEN)
+    if name == "google_tx":
+        return GoogleTranslator is not None
+    if name == "mymemory":
+        return MyMemoryTranslator is not None
+    return False
+
+
+def _provider_ready(name):
+    if not _provider_has_credentials(name):
+        return False
+    st = PROVIDER_STATE[name]
+    return (not st["circuit_open"]) and (time.time() >= st["cooldown_until"])
+
+
+def _mark_provider_ok(name):
+    st = PROVIDER_STATE[name]
+    st["consec_429"] = 0
+    st["consec_err"] = 0
+
+
+def _mark_provider_fail(name, err_msg, status_code=None, retry_after=0.0):
+    st = PROVIDER_STATE[name]
+    st["last_error"] = err_msg
+
+    # Immediate permanent disable on auth/missing-model errors
+    if status_code in (401, 403):
+        st["circuit_open"] = True
+        print(f"[Circuit Open] {name}: {err_msg} (check API key/permissions)")
+        return
+    if status_code == 404 and name != "google_tx":
+        st["circuit_open"] = True
+        print(f"[Circuit Open] {name}: {err_msg} (endpoint/model not found)")
+        return
+
+    if status_code == 429:
+        st["consec_429"] += 1
+        max_429 = 2 if name == "cloudflare" else 3
+        if st["consec_429"] >= max_429:
+            st["circuit_open"] = True
+            print(f"[Circuit Open] {name}: Repeated HTTP 429 ({err_msg}). Disabling for rest of run.")
+            return
+        cool = max(15.0 * st["consec_429"], min(retry_after, 60.0))
+        st["cooldown_until"] = time.time() + cool
+        print(f"[Cooldown] {name}: HTTP 429 -> pausing {int(cool)}s ({st['consec_429']}/{max_429})")
+        return
+
+    st["consec_err"] += 1
+    if st["consec_err"] >= 4:
+        st["circuit_open"] = True
+        print(f"[Circuit Open] {name}: Repeated errors ({err_msg}). Disabling for rest of run.")
+        return
+    st["cooldown_until"] = time.time() + 10.0
+    print(f"[Cooldown] {name}: {err_msg} -> pausing 10s ({st['consec_err']}/4)")
+
+
+def any_ai_ready():
+    return any(_provider_ready(p) for p in ("gemini", "groq", "openrouter", "cloudflare"))
+
+
+def gemini_available():
+    return _provider_ready("gemini")
+
+
 def save_failure_diagnostics(stage, exc):
     """Save sanitized error details for artifact upload and review."""
     os.makedirs(WORK_DIR, exist_ok=True)
@@ -137,8 +225,7 @@ def save_failure_diagnostics(stage, exc):
         "src_lang": SRC_LANG,
         "whisper_model": WHISPER_MODEL_SIZE,
         "start_part": START_PART,
-        "gemini_last_error": GEMINI_LAST_ERROR,
-        "gemini_circuit_open": GEMINI_CIRCUIT_OPEN,
+        "provider_state": PROVIDER_STATE,
         "error": str(exc),
         "traceback_tail": tb[-3500:],
     }
@@ -150,8 +237,7 @@ def save_failure_diagnostics(stage, exc):
         f.write(f"Stage: {stage}\n")
         f.write(f"Part: {START_PART} | Src: {SRC_LANG} -> Target: {TARGET_LANG}\n")
         f.write(f"Whisper: {WHISPER_MODEL_SIZE} | Separator: {USE_SEPARATOR}\n")
-        f.write(f"Gemini Circuit Open: {GEMINI_CIRCUIT_OPEN}\n")
-        f.write(f"Gemini Last Error: {GEMINI_LAST_ERROR or 'none'}\n")
+        f.write(f"Provider State: {json.dumps(PROVIDER_STATE, ensure_ascii=False)}\n")
         f.write(f"Error: {exc}\n\n")
         f.write(tb[-2500:])
 
@@ -275,86 +361,58 @@ def download_video(url, out_path):
     raise RuntimeError("Video download failed or file is too small.")
 
 
-def gemini_available():
-    return bool(GEMINI_API_KEY) and (not GEMINI_CIRCUIT_OPEN) and time.time() >= GEMINI_COOLDOWN_UNTIL
-
-
-def call_gemini_rest(parts, timeout=120):
-    global GEMINI_COOLDOWN_UNTIL, GEMINI_CONSECUTIVE_429, GEMINI_CIRCUIT_OPEN, GEMINI_LAST_ERROR
-
-    if not gemini_available():
+def call_gemini_rest(parts, timeout=AI_TIMEOUT_SEC):
+    if not _provider_ready("gemini"):
         return ""
 
     last_err = ""
-    hit_429_this_call = False
+    hit_429 = False
     retry_after_sec = 0.0
+    only_404 = True
 
     for model in GEMINI_MODELS:
-        if GEMINI_CIRCUIT_OPEN:
-            break
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
         payload = {"contents": [{"parts": parts}]}
 
-        for attempt in range(MAX_RETRIES_PER_MODEL + 1):
-            try:
-                r = requests.post(url, headers=headers, json=payload, timeout=timeout)
-                if r.status_code == 200:
-                    GEMINI_CONSECUTIVE_429 = 0
-                    data = r.json()
-                    cands = data.get("candidates", [])
-                    if not cands:
-                        return ""
-                    resp_parts = cands[0].get("content", {}).get("parts", [])
-                    return resp_parts[0].get("text", "") if resp_parts else ""
-
-                if r.status_code in (401, 403):
-                    GEMINI_CIRCUIT_OPEN = True
-                    GEMINI_LAST_ERROR = f"{model} HTTP {r.status_code} (check GEMINI_API_KEY)"
-                    print(f"[Gemini Auth Error] {GEMINI_LAST_ERROR}")
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            if r.status_code == 200:
+                _mark_provider_ok("gemini")
+                data = r.json()
+                cands = data.get("candidates", [])
+                if not cands:
                     return ""
+                resp_parts = cands[0].get("content", {}).get("parts", [])
+                return resp_parts[0].get("text", "") if resp_parts else ""
 
-                if r.status_code == 429:
-                    hit_429_this_call = True
-                    last_err = f"{model} HTTP 429"
-                    ra = r.headers.get("Retry-After", "").strip()
-                    if ra.isdigit():
-                        retry_after_sec = max(retry_after_sec, min(float(ra), 60.0))
-                    GEMINI_CONSECUTIVE_429 += 1
-                    if GEMINI_CONSECUTIVE_429 >= 12:
-                        GEMINI_CIRCUIT_OPEN = True
-                        GEMINI_LAST_ERROR = last_err
-                        print("[Gemini Circuit Open] Repeated 429; switching permanently to backup AI chain.")
-                        return ""
-                    if attempt < MAX_RETRIES_PER_MODEL:
-                        time.sleep(2)
-                        continue
-                    break
+            if r.status_code in (401, 403):
+                _mark_provider_fail("gemini", f"{model} HTTP {r.status_code}", status_code=r.status_code)
+                return ""
 
-                if r.status_code in (404, 400):
-                    last_err = f"{model} HTTP {r.status_code}"
-                    break
+            if r.status_code == 429:
+                only_404 = False
+                hit_429 = True
+                retry_after_sec = max(retry_after_sec, _parse_retry_after(r))
+                last_err = f"{model} HTTP 429"
+                continue
 
-                if r.status_code in (500, 502, 503, 504):
-                    last_err = f"{model} HTTP {r.status_code}"
-                    if attempt < MAX_RETRIES_PER_MODEL:
-                        time.sleep(2)
-                        continue
-                    break
+            if r.status_code == 404:
+                last_err = f"{model} HTTP 404"
+                continue
 
-                last_err = f"{model} HTTP {r.status_code}"
-                break
-            except Exception as e:
-                last_err = f"{model} Exception: {e}"
-                if attempt < MAX_RETRIES_PER_MODEL:
-                    time.sleep(2)
-                    continue
-                break
+            only_404 = False
+            last_err = f"{model} HTTP {r.status_code}"
+        except Exception as e:
+            only_404 = False
+            last_err = f"{model} Exception: {e}"
 
-    GEMINI_LAST_ERROR = last_err
-    if hit_429_this_call and not GEMINI_CIRCUIT_OPEN:
-        cool = max(25.0, retry_after_sec) if GEMINI_CONSECUTIVE_429 >= 5 else max(10.0, retry_after_sec)
-        GEMINI_COOLDOWN_UNTIL = time.time() + cool
+    if hit_429:
+        _mark_provider_fail("gemini", last_err, status_code=429, retry_after=retry_after_sec)
+    elif only_404:
+        _mark_provider_fail("gemini", last_err, status_code=404)
+    else:
+        _mark_provider_fail("gemini", last_err or "Gemini empty/failed")
     return ""
 
 
@@ -401,7 +459,9 @@ def _parse_json_id_map(raw_text):
     return out
 
 
-def _call_openai_compat(url, api_key, model, prompt, timeout=75):
+def _call_openai_compat(provider_name, url, api_key, model, prompt, timeout=AI_TIMEOUT_SEC):
+    if not _provider_ready(provider_name):
+        return ""
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -411,39 +471,62 @@ def _call_openai_compat(url, api_key, model, prompt, timeout=75):
         "temperature": 0.15,
         "messages": [{"role": "user", "content": prompt}],
     }
-    r = requests.post(url, headers=headers, json=payload, timeout=timeout)
-    if r.status_code != 200:
-        raise RuntimeError(f"{model} HTTP {r.status_code}")
-    data = r.json()
-    choices = data.get("choices", [])
-    if not choices:
+    try:
+        r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        if r.status_code != 200:
+            _mark_provider_fail(
+                provider_name,
+                f"{model} HTTP {r.status_code}",
+                status_code=r.status_code,
+                retry_after=_parse_retry_after(r),
+            )
+            return ""
+        _mark_provider_ok(provider_name)
+        data = r.json()
+        choices = data.get("choices", [])
+        if not choices:
+            return ""
+        return (choices[0].get("message", {}).get("content") or "").strip()
+    except Exception as e:
+        _mark_provider_fail(provider_name, f"{model} Exception: {e}")
         return ""
-    return (choices[0].get("message", {}).get("content") or "").strip()
 
 
-def _call_cloudflare_ai(prompt, timeout=75):
-    if not (CF_ACCOUNT_ID and CF_API_TOKEN):
+def _call_cloudflare_ai(prompt, timeout=AI_TIMEOUT_SEC):
+    if not _provider_ready("cloudflare"):
         return ""
     url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/meta/llama-3.1-8b-instruct"
     headers = {
         "Authorization": f"Bearer {CF_API_TOKEN}",
         "Content-Type": "application/json",
     }
-    r = requests.post(url, headers=headers, json={"prompt": prompt}, timeout=timeout)
-    if r.status_code != 200:
-        raise RuntimeError(f"CF AI HTTP {r.status_code}")
-    res = r.json().get("result", {})
-    return (res.get("response") or "").strip()
+    try:
+        r = requests.post(url, headers=headers, json={"prompt": prompt}, timeout=timeout)
+        if r.status_code != 200:
+            _mark_provider_fail(
+                "cloudflare",
+                f"CF AI HTTP {r.status_code}",
+                status_code=r.status_code,
+                retry_after=_parse_retry_after(r),
+            )
+            return ""
+        _mark_provider_ok("cloudflare")
+        res = r.json().get("result", {})
+        return (res.get("response") or "").strip()
+    except Exception as e:
+        _mark_provider_fail("cloudflare", f"CF AI Exception: {e}")
+        return ""
 
 
-def _get_ai_providers(prompt, timeout=90):
+def _get_ai_providers(prompt, timeout=AI_TIMEOUT_SEC):
     providers = []
-    if gemini_available():
+    if _provider_ready("gemini"):
         providers.append(("gemini", lambda: call_gemini_rest([{"text": prompt}], timeout=timeout)))
-    if GROQ_API_KEY:
+    if _provider_ready("groq"):
         providers.append((
             "groq",
             lambda: _call_openai_compat(
+                "groq",
                 "https://api.groq.com/openai/v1/chat/completions",
                 GROQ_API_KEY,
                 "llama-3.3-70b-versatile",
@@ -451,10 +534,11 @@ def _get_ai_providers(prompt, timeout=90):
                 timeout=timeout,
             ),
         ))
-    if OPENROUTER_API_KEY:
+    if _provider_ready("openrouter"):
         providers.append((
             "openrouter",
             lambda: _call_openai_compat(
+                "openrouter",
                 "https://openrouter.ai/api/v1/chat/completions",
                 OPENROUTER_API_KEY,
                 "meta-llama/llama-3.3-70b-instruct:free",
@@ -462,21 +546,17 @@ def _get_ai_providers(prompt, timeout=90):
                 timeout=timeout,
             ),
         ))
-    if CF_ACCOUNT_ID and CF_API_TOKEN:
+    if _provider_ready("cloudflare"):
         providers.append(("cloudflare", lambda: _call_cloudflare_ai(prompt, timeout=timeout)))
     return providers
 
 
-def call_multi_ai_text(prompt, timeout=90):
+def call_multi_ai_text(prompt, timeout=AI_TIMEOUT_SEC):
+    """Single-attempt per ready provider — NO nested retry storms."""
     for name, fn in _get_ai_providers(prompt, timeout=timeout):
-        for attempt in range(2):
-            try:
-                raw = (fn() or "").strip()
-                if raw:
-                    return raw, name
-            except Exception as e:
-                print(f"[AI {name} try {attempt + 1}/2] {e}")
-                time.sleep(1.2 * (attempt + 1))
+        raw = (fn() or "").strip()
+        if raw:
+            return raw, name
     return "", "none"
 
 
@@ -486,67 +566,7 @@ def build_story_glossary(segments):
     if not segments:
         return glossary
 
-    # Pick keyword-rich lines first (so Elder Li, Elder Zhang, Xiao Ya, Alchemy Hall, etc. are never missed)
-    picked_indices = []
-    seen_idx = set()
-    for i, s in enumerate(segments):
-        txt = s.get("src_text") or ""
-        if any(k in txt for k in GLOSSARY_KEYWORDS):
-            picked_indices.append(i)
-            seen_idx.add(i)
-
-    # Fill remainder with evenly sampled lines across start/middle/end
-    step = max(1, len(segments) // 160)
-    for i in range(0, len(segments), step):
-        if i not in seen_idx:
-            picked_indices.append(i)
-            seen_idx.add(i)
-
-    picked_indices.sort()
-    # Cap while preserving coverage across full runtime
-    if len(picked_indices) > 220:
-        stride = len(picked_indices) / 220.0
-        picked_indices = [picked_indices[int(k * stride)] for k in range(220)]
-
-    sampled = [segments[i]["src_text"] for i in picked_indices if segments[i].get("src_text")]
-    sample_text = "\n".join(sampled)[:9500]
-    lang_name = "English" if TARGET_LANG == "en" else "simple everyday spoken Hindi (Devanagari)"
-
-    prompt = f"""
-Analyze this video transcript excerpt and build a strictly consistent translation glossary in {lang_name}.
-Extract:
-1. "characters": every recurring person, sibling, elder, sect, family, clan, or title with ONE fixed spelling across the entire story:
-   - e.g. "李长老": "Elder Li" (NEVER "Elderly"!), "张长老": "Elder Zhang" (NEVER "Elder Bing"/"Elder Jong"), "小雅": "Xiao Ya" (NEVER "Sharp"/"Xiao Ying"), "陈默": "Chen Mo", "老田": "Old Tian" (NEVER "Old John"), "罗家": "Luo family" (NEVER "law family"), "青霄剑宗": "Qingxiao Sword Sect".
-2. "terms": key cultivation, drama, cooking, or equipment terms that must be translated accurately and consistently:
-   - e.g. "内门": "Inner Sect" (NEVER "intersect"), "外门": "Outer Sect", "丹房": "Alchemy Hall" (NEVER "prescription"), "废药园": "Waste Herb Garden", "敛气佩": "Qi-concealing pendant", "炼气": "Qi Refining", "凝气草": "Qi-Condensing Grass", "化名": "alias" (NEVER "flower name"), "风声太紧": "things are too hot" (NEVER "Tai Chi"), "木秀于林，风必摧之": "tall trees catch the wind", "机油": "engine oil" (NEVER "soy sauce"), "减压阀"/"压煤气": "gas regulator", "火小了": "the fire is low".
-
-Transcript excerpt:
-{sample_text}
-
-Return STRICT JSON object ONLY:
-{{"characters": {{"原文": "Fixed Name"}}, "terms": {{"原文": "accurate term"}}}}
-"""
-    raw, provider = call_multi_ai_text(prompt, timeout=90)
-    if raw:
-        parsed = _parse_json_obj(raw)
-        if isinstance(parsed.get("characters"), dict):
-            glossary["characters"] = {
-                str(k).strip(): str(v).strip()
-                for k, v in parsed["characters"].items()
-                if str(k).strip() and str(v).strip()
-            }
-        if isinstance(parsed.get("terms"), dict):
-            glossary["terms"] = {
-                str(k).strip(): str(v).strip()
-                for k, v in parsed["terms"].items()
-                if str(k).strip() and str(v).strip()
-            }
-        print(
-            f"[Glossary OK] {provider}: "
-            f"{len(glossary['characters'])} characters, {len(glossary['terms'])} terms locked."
-        )
-
-    # Apply optional user overrides from GLOSSARY_EXTRA_JSON secret/env
+    # Apply optional user overrides from GLOSSARY_EXTRA_JSON secret/env even if AI is unavailable
     if GLOSSARY_EXTRA_JSON:
         extra = _parse_json_obj(GLOSSARY_EXTRA_JSON)
         if isinstance(extra.get("characters"), dict):
@@ -557,6 +577,66 @@ Return STRICT JSON object ONLY:
             if k not in ("characters", "terms") and isinstance(v, str):
                 glossary["terms"][str(k)] = v
 
+    if not any_ai_ready():
+        print("[Glossary] No AI provider ready; using overrides only.")
+        return glossary
+
+    picked_indices = []
+    seen_idx = set()
+    for i, s in enumerate(segments):
+        txt = s.get("src_text") or ""
+        if any(k in txt for k in GLOSSARY_KEYWORDS):
+            picked_indices.append(i)
+            seen_idx.add(i)
+
+    step = max(1, len(segments) // 140)
+    for i in range(0, len(segments), step):
+        if i not in seen_idx:
+            picked_indices.append(i)
+            seen_idx.add(i)
+
+    picked_indices.sort()
+    if len(picked_indices) > 200:
+        stride = len(picked_indices) / 200.0
+        picked_indices = [picked_indices[int(k * stride)] for k in range(200)]
+
+    sampled = [segments[i]["src_text"] for i in picked_indices if segments[i].get("src_text")]
+    sample_text = "\n".join(sampled)[:9000]
+    lang_name = "English" if TARGET_LANG == "en" else "simple everyday spoken Hindi (Devanagari)"
+
+    prompt = f"""
+Analyze this video transcript excerpt and build a strictly consistent translation glossary in {lang_name}.
+Extract:
+1. "characters": every recurring person, sibling, elder, sect, family, clan, or title with ONE fixed spelling across the entire story:
+   - e.g. "李长老": "Elder Li" (NEVER "Elderly"!), "张长老": "Elder Zhang", "小雅": "Xiao Ya", "陈默": "Chen Mo", "老田": "Old Tian", "罗家": "Luo family".
+2. "terms": key cultivation, drama, cooking, or equipment terms that must be translated accurately and consistently:
+   - e.g. "内门": "Inner Sect", "外门": "Outer Sect", "丹房": "Alchemy Hall", "废药园": "Waste Herb Garden", "敛气佩": "Qi-concealing pendant", "炼气": "Qi Refining", "凝气草": "Qi-Condensing Grass", "化名": "alias", "风声太紧": "things are too hot", "木秀于林，风必摧之": "tall trees catch the wind", "机油": "engine oil", "减压阀"/"压煤气": "gas regulator", "火小了": "the fire is low".
+
+Transcript excerpt:
+{sample_text}
+
+Return STRICT JSON object ONLY:
+{{"characters": {{"原文": "Fixed Name"}}, "terms": {{"原文": "accurate term"}}}}
+"""
+    raw, provider = call_multi_ai_text(prompt, timeout=60)
+    if raw:
+        parsed = _parse_json_obj(raw)
+        if isinstance(parsed.get("characters"), dict):
+            for k, v in parsed["characters"].items():
+                sk, sv = str(k).strip(), str(v).strip()
+                if sk and sv and sk not in glossary["characters"]:
+                    glossary["characters"][sk] = sv
+        if isinstance(parsed.get("terms"), dict):
+            for k, v in parsed["terms"].items():
+                sk, sv = str(k).strip(), str(v).strip()
+                if sk and sv and sk not in glossary["terms"]:
+                    glossary["terms"][sk] = sv
+        print(
+            f"[Glossary OK] {provider}: "
+            f"{len(glossary['characters'])} characters, {len(glossary['terms'])} terms locked."
+        )
+    else:
+        print("[Glossary Warning] AI unavailable; continuing with fast translation.")
     return glossary
 
 
@@ -638,58 +718,118 @@ def enforce_translation_rules(src, text):
             out = re.sub(r"\b(?:the\s+)?prescription\b", "the Alchemy Hall", out, flags=re.IGNORECASE)
         if any(k in src_s for k in ("隐患", "威胁", "放过")):
             out = re.sub(r"\bthread\b", "threat", out, flags=re.IGNORECASE)
-        # Remove accidental single-letter stutter like "E Elder"
         out = re.sub(r"\b([b-hj-zB-HJ-Z])[\s-]+(?=\1[a-z]{2,}\b)", "", out)
     return re.sub(r"\s+", " ", out).strip()
 
 
-def translate_fallback_line(src_text):
-    global FALLBACK_ERROR_LOGGED
+def _gt_one(txt, src_lang, target):
+    try:
+        out = GoogleTranslator(source=src_lang, target=target).translate(txt)
+        return (out or "").strip(), ""
+    except Exception as e:
+        return "", str(e)
 
-    txt = (src_text or "").strip()
-    if not txt:
-        return ""
-    if txt in TRANSLATION_CACHE and not has_cjk(TRANSLATION_CACHE[txt]):
-        return TRANSLATION_CACHE[txt]
+
+def _mm_one(txt, src_lang, target):
+    try:
+        out = MyMemoryTranslator(source=src_lang, target=target).translate(txt)
+        return (out or "").strip(), ""
+    except Exception as e:
+        return "", str(e)
+
+
+def translate_fallback_batch(src_texts):
+    """Fast chunked GoogleTranslator + parallel backup fallback (finishes 1000 lines in ~30s)."""
+    results = {}
+    unique = []
+    seen = set()
+    for t in src_texts:
+        tt = (t or "").strip()
+        if not tt or tt in seen:
+            continue
+        seen.add(tt)
+        if tt in TRANSLATION_CACHE and not has_cjk(TRANSLATION_CACHE[tt]):
+            results[tt] = TRANSLATION_CACHE[tt]
+        else:
+            unique.append(tt)
+
+    if not unique:
+        return results
 
     target = "en" if TARGET_LANG == "en" else "hi"
-    src_candidates = ("auto", "zh-CN") if DETECTED_SRC_LANG.startswith("zh") else ("auto", DETECTED_SRC_LANG)
-    last_err = ""
+    src_lang = "zh-CN" if DETECTED_SRC_LANG.startswith("zh") else ("auto" if DETECTED_SRC_LANG in ("", "auto") else DETECTED_SRC_LANG)
 
-    if GoogleTranslator is not None:
-        for src_lang in src_candidates:
-            for attempt in range(TRANSLATE_LINE_RETRIES):
-                try:
-                    out = GoogleTranslator(source=src_lang, target=target).translate(txt)
-                    if out and out.strip():
-                        res = enforce_translation_rules(txt, out.strip())
-                        if res and not has_cjk(res):
-                            return res
-                except Exception as e:
-                    last_err = f"GoogleTranslator({src_lang}): {e}"
-                    time.sleep(0.6 * (attempt + 1))
-    else:
-        last_err = "deep-translator not installed"
+    # Step 1: Fast chunked newline translation via GoogleTranslator
+    if _provider_ready("google_tx"):
+        chunk_size = 12
+        for i in range(0, len(unique), chunk_size):
+            if not _provider_ready("google_tx"):
+                break
+            chunk = unique[i:i + chunk_size]
+            clean_chunk = [re.sub(r"\s+", " ", c).strip() for c in chunk]
+            joined = "\n".join(clean_chunk)
+            out, err = _gt_one(joined, src_lang, target)
+            if err:
+                is_429 = ("429" in err) or ("too many" in err.lower())
+                _mark_provider_fail("google_tx", f"GoogleTx: {err[:120]}", status_code=(429 if is_429 else None))
+                if is_429:
+                    break
+                continue
+            _mark_provider_ok("google_tx")
+            lines = [ln.strip() for ln in out.splitlines()]
+            if len(lines) == len(chunk):
+                for src, tr in zip(chunk, lines):
+                    cleaned = enforce_translation_rules(src, tr)
+                    if cleaned and not has_cjk(cleaned):
+                        results[src] = cleaned
+                        TRANSLATION_CACHE[src] = cleaned
 
-    if MyMemoryTranslator is not None:
+        # Parallel single-line retry ONLY for lines missed by chunk alignment
+        missed = [t for t in unique if t not in results]
+        if missed and _provider_ready("google_tx"):
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [(src, ex.submit(_gt_one, src, src_lang, target)) for src in missed]
+                for src, fut in futs:
+                    out, err = fut.result()
+                    if err:
+                        is_429 = ("429" in err) or ("too many" in err.lower())
+                        _mark_provider_fail("google_tx", f"GoogleTx: {err[:120]}", status_code=(429 if is_429 else None))
+                        continue
+                    cleaned = enforce_translation_rules(src, out)
+                    if cleaned and not has_cjk(cleaned):
+                        results[src] = cleaned
+                        TRANSLATION_CACHE[src] = cleaned
+
+    # Step 2: MyMemory backup ONLY for any remaining unresolved lines
+    still_missed = [t for t in unique if t not in results]
+    if still_missed and _provider_ready("mymemory"):
         mm_src = "zh-CN" if DETECTED_SRC_LANG.startswith("zh") else DETECTED_SRC_LANG
-        mm_targets = (target, "en-US" if target == "en" else "hi-IN")
-        for mm_tgt in mm_targets:
-            for attempt in range(TRANSLATE_LINE_RETRIES):
-                try:
-                    out = MyMemoryTranslator(source=mm_src, target=mm_tgt).translate(txt)
-                    if out and out.strip():
-                        res = enforce_translation_rules(txt, out.strip())
-                        if res and not has_cjk(res):
-                            return res
-                except Exception as e:
-                    last_err = f"MyMemoryTranslator({mm_src}->{mm_tgt}): {e}"
-                    time.sleep(0.8 * (attempt + 1))
+        mm_tgt = "en-US" if target == "en" else "hi-IN"
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [(src, ex.submit(_mm_one, src, mm_src, mm_tgt)) for src in still_missed]
+            for src, fut in futs:
+                if not _provider_ready("mymemory"):
+                    break
+                out, err = fut.result()
+                if err:
+                    if ("USED ALL AVAILABLE" in err.upper()) or ("429" in err):
+                        PROVIDER_STATE["mymemory"]["circuit_open"] = True
+                        PROVIDER_STATE["mymemory"]["last_error"] = err[:120]
+                        print("[Circuit Open] mymemory: free quota exhausted.")
+                    else:
+                        _mark_provider_fail("mymemory", f"MyMemory: {err[:120]}")
+                    continue
+                if "MYMEMORY WARNING" in out.upper():
+                    PROVIDER_STATE["mymemory"]["circuit_open"] = True
+                    PROVIDER_STATE["mymemory"]["last_error"] = "MyMemory daily quota exhausted"
+                    print("[Circuit Open] mymemory: free quota exhausted.")
+                    continue
+                cleaned = enforce_translation_rules(src, out)
+                if cleaned and not has_cjk(cleaned):
+                    results[src] = cleaned
+                    TRANSLATION_CACHE[src] = cleaned
 
-    if not FALLBACK_ERROR_LOGGED:
-        print(f"[Backup Translator Error] {last_err}")
-        FALLBACK_ERROR_LOGGED = True
-    return ""
+    return results
 
 
 def translate_single_line_with_retry(
@@ -699,6 +839,9 @@ def translate_single_line_with_retry(
         cached = TRANSLATION_CACHE[src_text]
         if not has_cjk(cached):
             return cached, "cache"
+
+    if not any_ai_ready():
+        return "", "none"
 
     lang_name = "English" if TARGET_LANG == "en" else "simple everyday spoken Hindi"
     max_words = max_words_for_dur(dur)
@@ -722,26 +865,22 @@ def translate_single_line_with_retry(
         f"Return ONLY the single translated line (no quotes, no explanation):"
     )
 
-    for retry_idx in range(1, TRANSLATE_LINE_RETRIES + 1):
-        raw, provider = call_multi_ai_text(prompt, timeout=45)
+    for _ in range(TRANSLATE_LINE_RETRIES):
+        if not any_ai_ready():
+            break
+        raw, provider = call_multi_ai_text(prompt, timeout=35)
         if raw:
             line = raw.splitlines()[0].strip().strip('"').strip("'")
             line = enforce_translation_rules(src_text, line)
             if line and not has_cjk(line):
                 if forbidden_text and _norm_text(line) == _norm_text(forbidden_text):
-                    time.sleep(0.4 * retry_idx)
                     continue
                 return line, provider
-        time.sleep(0.5 * retry_idx)
-
-    fb = translate_fallback_line(src_text)
-    if fb:
-        return fb, "backup"
     return "", "failed"
 
 
-def refine_segment_from_words(seg, max_seg_dur=7.5, pause_split_sec=0.45):
-    """Tighten Whisper segment timestamps using word_timestamps and split long segments at pauses."""
+def refine_segment_from_words(seg, max_seg_dur=10.0, pause_split_sec=0.80):
+    """Tighten Whisper timestamps with word_timestamps without over-splitting into tiny fragments."""
     words = list(getattr(seg, "words", None) or [])
     if not words:
         txt = (seg.text or "").strip()
@@ -765,7 +904,7 @@ def refine_segment_from_words(seg, max_seg_dur=7.5, pause_split_sec=0.45):
             cur_dur = float(w.end) - float(cur_words[0].start)
             prev_txt = (prev_w.word or "").strip()
             ends_sentence = any(prev_txt.endswith(p) for p in ("。", "！", "？", ".", "!", "?", "；", ";"))
-            if (gap >= pause_split_sec) or (ends_sentence and cur_dur >= 1.1) or (cur_dur >= max_seg_dur and gap >= 0.12):
+            if (gap >= pause_split_sec) or (ends_sentence and cur_dur >= 2.2) or (cur_dur >= max_seg_dur and gap >= 0.20):
                 groups.append(cur_words)
                 cur_words = []
         cur_words.append(w)
@@ -785,6 +924,26 @@ def refine_segment_from_words(seg, max_seg_dur=7.5, pause_split_sec=0.45):
             "src_text": re.sub(r"\s+", " ", raw_join).strip(),
         })
     return refined
+
+
+def merge_short_segments(segments, max_gap=0.35, min_dur=0.8, max_merged_dur=9.0):
+    """Merge tiny consecutive fragments so API calls stay low and speech flows naturally."""
+    if not segments:
+        return []
+    merged = [dict(segments[0])]
+    for cur in segments[1:]:
+        prev = merged[-1]
+        gap = float(cur["start"]) - float(prev["end"])
+        prev_dur = float(prev["end"]) - float(prev["start"])
+        cur_dur = float(cur["end"]) - float(cur["start"])
+        total_dur = float(cur["end"]) - float(prev["start"])
+        if gap <= max_gap and total_dur <= max_merged_dur and (prev_dur < min_dur or cur_dur < min_dur):
+            sep = "" if (has_cjk(prev["src_text"]) and has_cjk(cur["src_text"])) else " "
+            prev["end"] = cur["end"]
+            prev["src_text"] = (prev["src_text"] + sep + cur["src_text"]).strip()
+        else:
+            merged.append(dict(cur))
+    return merged
 
 
 def transcribe_with_whisper(audio_wav):
@@ -825,7 +984,6 @@ def transcribe_with_whisper(audio_wav):
         raw_txt = (getattr(seg, "text", "") or "").strip()
         seg_dur = max(0.0, float(seg.end) - float(seg.start))
 
-        # Drop silent/music hallucinations (e.g. random "21" during fight scenes)
         if not raw_txt:
             continue
         if no_sp > 0.70 and avg_lp < -0.95:
@@ -847,14 +1005,19 @@ def transcribe_with_whisper(audio_wav):
             last_end = p["end"]
             results.append(p)
 
+    before_merge = len(results)
+    results = merge_short_segments(results)
     print(
-        f"Detected {len(results)} tightly-timed speech segments "
-        f"(dropped {dropped_hallucinations} noise/hallucinations)."
+        f"Detected {len(results)} speech segments (merged from {before_merge}, "
+        f"dropped {dropped_hallucinations} noise/hallucinations)."
     )
     return results
 
 
 def translate_batch_multi_ai(batch_segments, glossary, prev_context):
+    if not any_ai_ready():
+        return {}, "none"
+
     lang_name = "English" if TARGET_LANG == "en" else "simple everyday spoken Hindi"
     items = [
         {
@@ -888,18 +1051,14 @@ Return STRICT JSON array ONLY with the SAME "id" values:
 [{{"id": 0, "text": "Short natural line"}}]
 """
 
-    for name, fn in _get_ai_providers(prompt, timeout=95):
-        for attempt in range(2):
-            try:
-                raw = fn()
-                mapping = _parse_json_id_map(raw)
-                if mapping:
-                    print(f"[Translate OK] {name} ({len(mapping)}/{len(batch_segments)} lines)")
-                    return mapping, name
-            except Exception as e:
-                print(f"[Translate {name} try {attempt + 1}/2] {e}")
-                time.sleep(1.5 * (attempt + 1))
-
+    for name, fn in _get_ai_providers(prompt, timeout=AI_TIMEOUT_SEC):
+        raw = fn()
+        if not raw:
+            continue
+        mapping = _parse_json_id_map(raw)
+        if mapping:
+            print(f"[Translate OK] {name} ({len(mapping)}/{len(batch_segments)} lines)")
+            return mapping, name
     return {}, "none"
 
 
@@ -913,21 +1072,41 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE):
 
     for start_idx in range(0, total, batch_size):
         batch = segments[start_idx:start_idx + batch_size]
-        uncached = [s for s in batch if s["src_text"] not in TRANSLATION_CACHE]
+        uncached_texts = [
+            s["src_text"] for s in batch
+            if s.get("src_text") and (s["src_text"] not in TRANSLATION_CACHE or has_cjk(TRANSLATION_CACHE[s["src_text"]]))
+        ]
 
         mapping = {}
         provider_used = "cache"
-        if uncached:
-            print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via Multi-AI chain...")
+        ai_hits = 0
+        if uncached_texts and any_ai_ready():
+            print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via Multi-AI...")
             mapping, provider_used = translate_batch_multi_ai(batch, glossary, translated[-3:])
+            for local_i, seg in enumerate(batch):
+                cand_check = enforce_translation_rules(seg["src_text"], mapping.get(local_i, ""))
+                if cand_check and not has_cjk(cand_check):
+                    ai_hits += 1
 
+        # If ALL AI providers failed/circuit-opened on this batch, jump straight to fast batch fallback
+        fb_map = {}
+        if uncached_texts and ai_hits == 0:
+            print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via fast batch fallback...")
+            fb_map = translate_fallback_batch(uncached_texts)
+            provider_used = "backup"
+
+        single_ai_used = 0
+        extra_fb_needed = []
+
+        # First pass for this batch
+        batch_resolved = []
         for local_i, seg in enumerate(batch):
             global_i = start_idx + local_i
             src = (seg.get("src_text") or "").strip()
             if not src:
                 continue
 
-            prev_seg = translated[-1] if translated else None
+            prev_seg = batch_resolved[-1] if batch_resolved else (translated[-1] if translated else None)
             prev_src = prev_seg["src_text"] if prev_seg else ""
             prev_out = prev_seg["text"] if prev_seg else ""
             next_src = segments[global_i + 1]["src_text"] if global_i + 1 < total else ""
@@ -935,78 +1114,89 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE):
 
             if src in TRANSLATION_CACHE and not has_cjk(TRANSLATION_CACHE[src]):
                 out_text = enforce_translation_rules(src, TRANSLATION_CACHE[src])
-                translated.append({
-                    "start": seg["start"],
-                    "end": seg["end"],
-                    "src_text": src,
-                    "text": out_text,
-                    "source": "cache",
+                src_tag = "backup" if provider_used == "backup" else "cache"
+                if src in fb_map:
+                    fallback_count += 1
+                batch_resolved.append({
+                    "start": seg["start"], "end": seg["end"], "src_text": src, "text": out_text, "source": src_tag
                 })
                 continue
 
             cand = enforce_translation_rules(src, mapping.get(local_i, ""))
-            is_bad = (not cand) or has_cjk(cand)
+            if (not cand or has_cjk(cand)) and src in fb_map:
+                cand = enforce_translation_rules(src, fb_map[src])
+                if cand and not has_cjk(cand):
+                    TRANSLATION_CACHE[src] = cand
+                    fallback_count += 1
+                    batch_resolved.append({
+                        "start": seg["start"], "end": seg["end"], "src_text": src, "text": cand, "source": "backup"
+                    })
+                    continue
 
-            # Duplicate-line detector (catches LLM ID-shift/repeat errors)
-            is_dup = False
-            if (
+            is_bad = (not cand) or has_cjk(cand)
+            is_dup = (
                 not is_bad
-                and prev_out
+                and bool(prev_out)
                 and len(_norm_text(cand)) > 10
                 and _norm_text(cand) == _norm_text(prev_out)
                 and _norm_text(src) != _norm_text(prev_src)
-            ):
-                is_dup = True
+            )
 
             if not is_bad and not is_dup:
                 TRANSLATION_CACHE[src] = cand
                 ai_count += 1
-                translated.append({
-                    "start": seg["start"],
-                    "end": seg["end"],
-                    "src_text": src,
-                    "text": cand,
-                    "source": provider_used,
+                batch_resolved.append({
+                    "start": seg["start"], "end": seg["end"], "src_text": src, "text": cand, "source": provider_used
                 })
-            else:
+            elif ai_hits > 0 and single_ai_used < MAX_SINGLE_AI_PER_BATCH and any_ai_ready():
+                single_ai_used += 1
                 if is_dup:
                     dedup_fixed += 1
-                    print(f"[Dup Guard] Re-translating line {global_i + 1} (prevented repeat of prev line)")
+                    print(f"[Dup Guard] Re-translating line {global_i + 1}")
                 forbidden = prev_out if is_dup else ""
                 retried_text, source = translate_single_line_with_retry(
-                    src,
-                    dur,
-                    glossary,
-                    prev_src=prev_src,
-                    prev_dub=prev_out,
-                    next_src=next_src,
-                    forbidden_text=forbidden,
+                    src, dur, glossary,
+                    prev_src=prev_src, prev_dub=prev_out, next_src=next_src, forbidden_text=forbidden,
                 )
                 retried_text = enforce_translation_rules(src, retried_text)
-
                 if retried_text and not has_cjk(retried_text):
                     if not (is_dup and _norm_text(retried_text) == _norm_text(prev_out)):
                         TRANSLATION_CACHE[src] = retried_text
-                    if source == "backup":
-                        fallback_count += 1
-                    else:
-                        ai_count += 1
-                    out_text = retried_text
+                    ai_count += 1
+                    batch_resolved.append({
+                        "start": seg["start"], "end": seg["end"], "src_text": src, "text": retried_text, "source": source
+                    })
                 else:
-                    raw_kept += 1
-                    source = "raw"
-                    out_text = "" if SKIP_UNTRANSLATED_TTS else src
-
-                translated.append({
-                    "start": seg["start"],
-                    "end": seg["end"],
-                    "src_text": src,
-                    "text": out_text,
-                    "source": source,
+                    extra_fb_needed.append(len(batch_resolved))
+                    batch_resolved.append({
+                        "start": seg["start"], "end": seg["end"], "src_text": src, "text": "", "source": "pending"
+                    })
+            else:
+                extra_fb_needed.append(len(batch_resolved))
+                batch_resolved.append({
+                    "start": seg["start"], "end": seg["end"], "src_text": src, "text": "", "source": "pending"
                 })
 
+        # Resolve any leftover lines via batch fallback in one pass
+        if extra_fb_needed:
+            pending_texts = [batch_resolved[idx]["src_text"] for idx in extra_fb_needed]
+            extra_map = translate_fallback_batch(pending_texts)
+            for idx in extra_fb_needed:
+                src = batch_resolved[idx]["src_text"]
+                tr = enforce_translation_rules(src, extra_map.get(src, ""))
+                if tr and not has_cjk(tr):
+                    TRANSLATION_CACHE[src] = tr
+                    batch_resolved[idx]["text"] = tr
+                    batch_resolved[idx]["source"] = "backup"
+                    fallback_count += 1
+                else:
+                    raw_kept += 1
+                    batch_resolved[idx]["text"] = "" if SKIP_UNTRANSLATED_TTS else src
+                    batch_resolved[idx]["source"] = "raw"
+
+        translated.extend(batch_resolved)
         if provider_used == "gemini" and gemini_available():
-            time.sleep(0.4)
+            time.sleep(0.35)
 
     print(
         f"Translated {len(translated)}/{total} lines "
@@ -1016,7 +1206,7 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE):
     if total > 0 and raw_kept > total * 0.5:
         raise RuntimeError(
             f"Translation failed for most lines (Raw kept: {raw_kept}/{total}). "
-            f"Check GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY / network before uploading."
+            f"Check provider keys/quotas in failure_summary.txt."
         )
     return translated
 
@@ -1084,7 +1274,7 @@ Return STRICT JSON ONLY (no markdown fences) with these exact keys:
 }}
 """
         try:
-            raw = call_gemini_rest([{"text": prompt}], timeout=90).strip()
+            raw = call_gemini_rest([{"text": prompt}], timeout=60).strip()
             parsed = _parse_json_obj(raw)
             data = {**fallback_data, **parsed} if parsed else fallback_data
         except Exception as e:
@@ -1103,24 +1293,23 @@ Return STRICT JSON ONLY (no markdown fences) with these exact keys:
 
 
 def generate_ai_thumbnail_bg(prompt, out_path):
-    if not (CF_ACCOUNT_ID and CF_API_TOKEN and prompt):
+    if not (CF_ACCOUNT_ID and CF_API_TOKEN and prompt) or PROVIDER_STATE["cloudflare"]["circuit_open"]:
         return False
     url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
     headers = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"}
-    for attempt in range(3):
-        try:
-            r = requests.post(url, headers=headers, json={"prompt": prompt, "steps": 8}, timeout=90)
-            if r.status_code == 200:
-                img_b64 = r.json().get("result", {}).get("image")
-                if img_b64:
-                    with open(out_path, "wb") as f:
-                        f.write(base64.b64decode(img_b64))
-                    print("High-CTR AI thumbnail background generated!")
-                    return True
-            time.sleep(5)
-        except Exception as e:
-            print(f"[Thumb AI Warning] {e}")
-            time.sleep(5)
+    try:
+        r = requests.post(url, headers=headers, json={"prompt": prompt, "steps": 8}, timeout=60)
+        if r.status_code == 200:
+            img_b64 = r.json().get("result", {}).get("image")
+            if img_b64:
+                with open(out_path, "wb") as f:
+                    f.write(base64.b64decode(img_b64))
+                print("High-CTR AI thumbnail background generated!")
+                return True
+        else:
+            print(f"[Thumb AI Skipped] HTTP {r.status_code} — using video frame fallback.")
+    except Exception as e:
+        print(f"[Thumb AI Warning] {e}")
     return False
 
 
@@ -1179,12 +1368,9 @@ def clean_tts_text(text):
         return ""
     out = text
     if TARGET_LANG == "en":
-        # Avoid spelling out "H-M-P-H"
         out = re.sub(r"\bh+m+p+h+\b", "Hmm.", out, flags=re.IGNORECASE)
         out = re.sub(r"\btsk\b", "Tch.", out, flags=re.IGNORECASE)
-        # Prevent "Elder Li" slurring into "Elderly"
         out = re.sub(r"\bElder\s+Li\b", "Elder Lee", out, flags=re.IGNORECASE)
-        # Consistent pronunciation for "Qi" (avoids "Shi" or "Q-I")
         out = re.sub(r"\b[Qq]i\b", "Chi", out)
         pattern = r"[^a-zA-Z0-9.,!?'\"\-\s]"
     else:
@@ -1196,31 +1382,37 @@ async def tts_one(text, out_mp3):
     clean = clean_tts_text(text)
     if not clean or len(clean) < 2:
         return False
-    for attempt in range(5):
+    for attempt in range(3):
         try:
             await edge_tts.Communicate(clean, VOICE).save(out_mp3)
             if has_audible_audio(out_mp3):
                 return True
         except Exception as e:
-            print(f"[TTS Warning] attempt {attempt + 1}/5: {e}")
+            print(f"[TTS Warning] attempt {attempt + 1}/3: {e}")
         if os.path.exists(out_mp3):
             try:
                 os.remove(out_mp3)
             except OSError:
                 pass
-        await asyncio.sleep(1.2 * (attempt + 1))
+        await asyncio.sleep(0.8 * (attempt + 1))
     return False
 
 
 async def _tts_batch_async(segments, temp_dir, concurrency=TTS_CONCURRENCY):
     sem = asyncio.Semaphore(concurrency)
     results = {}
+    done = 0
+    total = len(segments)
 
     async def worker(idx, text):
+        nonlocal done
         raw_mp3 = os.path.join(temp_dir, f"s_{idx:05d}.mp3")
         async with sem:
             ok = await tts_one(text, raw_mp3)
         results[idx] = raw_mp3 if ok else ""
+        done += 1
+        if done % 100 == 0 or done == total:
+            print(f"[TTS Progress] {done}/{total} lines ready")
 
     await asyncio.gather(*(worker(j, seg.get("text", "")) for j, seg in enumerate(segments)))
     return results
@@ -1259,12 +1451,10 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
         raw_slot_dur = max(0.20, end_t - start_t)
         if j + 1 < num_segs:
             next_start = float(segments[j + 1]["start"])
-            # Borrow at most 0.35s of silence and never overlap/spill into the next line or scene cut
             allowed_until_next = next_start - start_t - 0.04
             max_slot_dur = min(raw_slot_dur + 0.35, allowed_until_next)
             max_slot_dur = max(0.25, min(max_slot_dur, total_dur - start_t - 0.05))
         else:
-            # Ensure the very last line completes cleanly before the video ends
             max_slot_dur = max(0.20, total_dur - start_t - 0.10)
 
         fitted_wav = os.path.join(temp_dir, f"f_{j:05d}.wav")
@@ -1563,19 +1753,24 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     total_dur = get_duration(part_mp4)
     print(f"=== START PART {part_num}/{total_parts} ({total_dur / 60:.1f} min) ===")
 
+    t0 = time.time()
     full_orig_wav = os.path.join(part_dir, "orig_full.wav")
     run_cmd(["ffmpeg", "-y", "-i", part_mp4, "-vn", "-ac", "1", "-ar", "16000", full_orig_wav])
     raw_segs = transcribe_with_whisper(full_orig_wav)
     if os.path.exists(full_orig_wav):
         os.remove(full_orig_wav)
+    print(f"[Stage Time] Whisper done in {(time.time() - t0) / 60:.1f} min")
 
+    t0 = time.time()
     glossary = build_story_glossary(raw_segs)
     glossary_path = os.path.join(OUTPUT_DIR, f"glossary_{TARGET_LANG}_part_{part_num}.json")
     with open(glossary_path, "w", encoding="utf-8") as f:
         json.dump(glossary, f, ensure_ascii=False, indent=2)
-    print(f"Saved locked glossary: {glossary_path}")
+    print(f"Saved locked glossary: {glossary_path} ({(time.time() - t0):.1f}s)")
 
+    t0 = time.time()
     translated_segs = translate_all_segments(raw_segs, glossary, batch_size=TRANSLATE_BATCH_SIZE)
+    print(f"[Stage Time] Translation done in {(time.time() - t0) / 60:.1f} min")
 
     script_path = os.path.join(OUTPUT_DIR, f"dubbed_script_{TARGET_LANG}_part_{part_num}.json")
     with open(script_path, "w", encoding="utf-8") as f:
@@ -1585,14 +1780,17 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     sample_script = " ".join([s["text"] for s in translated_segs[:80] if s.get("text")])
     chapters_text = build_chapters(translated_segs, total_dur)
 
+    t0 = time.time()
     merged_audio = os.path.join(part_dir, "merged_dub.wav")
     build_synced_audio_track(translated_segs, total_dur, merged_audio, temp_dir)
+    print(f"[Stage Time] Edge-TTS & timeline done in {(time.time() - t0) / 60:.1f} min")
 
     bg_source = part_mp4
     if KEEP_ORIG_AUDIO and BG_VOLUME > 0 and USE_SEPARATOR:
         try:
+            t0 = time.time()
             bg_source = separate_instrumental_audio(part_mp4, part_dir)
-            print(f"Using separated instrumental audio: {bg_source}")
+            print(f"Using separated instrumental audio: {bg_source} ({(time.time() - t0) / 60:.1f} min)")
         except Exception as e:
             print(f"[Separator Warning] Falling back to original audio: {e}")
             bg_source = part_mp4
@@ -1600,7 +1798,6 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     main_dub_mp4 = os.path.join(part_dir, f"main_part_{part_num}.mp4")
     if KEEP_ORIG_AUDIO and BG_VOLUME > 0:
         if bg_source != part_mp4:
-            # 3 inputs so video stream always maps from part_mp4 even when bg_source is a Demucs WAV
             inputs = ["-i", part_mp4, "-i", bg_source, "-i", merged_audio]
             bg_in, dub_in = "1:a", "2:a"
         else:
@@ -1673,6 +1870,11 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
 def main():
     stage = "init"
     try:
+        print(
+            f"[Keys Loaded] GEMINI={bool(GEMINI_API_KEY)}, GROQ={bool(GROQ_API_KEY)}, "
+            f"OPENROUTER={bool(OPENROUTER_API_KEY)}, CLOUDFLARE={bool(CF_ACCOUNT_ID and CF_API_TOKEN)}, "
+            f"YOUTUBE={bool(TOKEN_JSON_2)}"
+        )
         if not INPUT_URL:
             raise RuntimeError("INPUT Google Drive URL is missing.")
         if os.path.exists(WORK_DIR):
