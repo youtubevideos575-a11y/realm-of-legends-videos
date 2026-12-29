@@ -28,7 +28,7 @@ on:
           - auto
           - en
       whisper_model:
-        description: "Whisper model (small = balanced, medium = sharpest for action/crying, base = fast)"
+        description: "Whisper model (small = balanced, medium = sharpest, base = fast)"
         required: false
         default: "small"
         type: choice
@@ -109,9 +109,10 @@ jobs:
           BG_VOLUME: "0.22"
           DUB_VOLUME: "1.65"
           MAX_ATEMPO: "1.85"
-          TTS_CONCURRENCY: "2"
+          TTS_CONCURRENCY: "4"
           SKIP_UNTRANSLATED_TTS: "0"
-          TRANSLATE_LINE_RETRIES: "2"
+          TRANSLATE_BATCH_SIZE: "30"
+          TRANSLATE_LINE_RETRIES: "1"
           WHISPER_MODEL: ${{ github.event.inputs.whisper_model }}
           GEMINI_MODELS: "gemini-2.5-flash,gemini-2.5-flash-lite"
           PYTHONUNBUFFERED: "1"
@@ -129,7 +130,7 @@ jobs:
           retention-days: 7
 
       - name: Upload failure diagnostics artifact
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: dub-failure-logs-${{ github.run_id }}
