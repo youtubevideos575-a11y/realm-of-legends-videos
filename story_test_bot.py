@@ -1,8 +1,10 @@
 import os
 import re
+import sys
 import json
 import math
 import time
+import signal
 import base64
 import shutil
 import asyncio
@@ -22,13 +24,9 @@ from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-try:
-    from deep_translator import GoogleTranslator, MyMemoryTranslator
-except Exception:
-    GoogleTranslator = None
-    MyMemoryTranslator = None
-
 # ================= CONFIG =================
+RUN_START_TS = time.time()
+
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
@@ -42,17 +40,27 @@ INPUT_URL = os.environ.get("INPUT", "").strip()
 TARGET_LANG = os.environ.get("LANGUAGE", "en").strip().lower()
 SRC_LANG = os.environ.get("SRC_LANG", "zh").strip().lower()
 
-START_PART = max(1, int(os.environ.get("START_PART", "1")))
-MAX_PARTS_PER_RUN = 1  # Har run mein 1 part (6 ghante ke andar safe finish)
+_raw_start_part = os.environ.get("START_PART", "1").strip()
+START_PART = max(1, int(_raw_start_part)) if _raw_start_part.isdigit() else 1
+MAX_PARTS_PER_RUN = 1  # Har run mein 1 part (safe finish)
 
-PART_SEC = 3600        # 1 hour per part
+PART_MINUTES = max(10, min(120, int(os.environ.get("PART_MINUTES", "60").strip() or "60")))
+PART_SEC = PART_MINUTES * 60
+
 MAX_ATEMPO = float(os.environ.get("MAX_ATEMPO", "1.85"))
 TTS_CONCURRENCY = max(1, min(6, int(os.environ.get("TTS_CONCURRENCY", "4"))))
+TTS_TIMEOUT_SEC = max(10, min(60, int(os.environ.get("TTS_TIMEOUT_SEC", "20"))))
+TTS_RETRIES = max(1, min(3, int(os.environ.get("TTS_RETRIES", "2"))))
+CMD_TIMEOUT_SEC = max(120, int(os.environ.get("CMD_TIMEOUT_SEC", "1800")))
+MAX_RUNTIME_MIN = max(30, int(os.environ.get("MAX_RUNTIME_MIN", "320")))
+DEADLINE_TS = RUN_START_TS + MAX_RUNTIME_MIN * 60
+
 KEEP_ORIG_AUDIO = os.environ.get("KEEP_ORIG_AUDIO", "1").strip() == "1"
 USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "0").strip() == "1"
 USE_INTRO_OUTRO = os.environ.get("USE_INTRO_OUTRO", "0").strip() == "1"
 USE_AUTO_DUCKING = os.environ.get("USE_AUTO_DUCKING", "1").strip() == "1"
 DEMUCS_MODEL = os.environ.get("DEMUCS_MODEL", "htdemucs").strip()
+DEMUCS_CHUNK_SEC = 300  # 5-min chunks prevent CPU OOM & give live progress
 BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.22" if KEEP_ORIG_AUDIO else "0.0"))
 DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.65"))
 SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "0").strip() == "1"
@@ -61,6 +69,8 @@ WORK_DIR = "work_dub"
 OUTPUT_DIR = os.path.join(WORK_DIR, "output")
 
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "small").strip()
+WHISPER_BEAM_SIZE = max(1, min(5, int(os.environ.get("WHISPER_BEAM_SIZE", "1"))))
+WORD_TIMESTAMPS = os.environ.get("WORD_TIMESTAMPS", "0").strip() == "1"
 WHISPER_MODEL = None
 DETECTED_SRC_LANG = "zh" if SRC_LANG == "zh" else "auto"
 
@@ -73,11 +83,12 @@ VOICE = VOICE_MAP.get(TARGET_LANG, "en-US-ChristopherNeural")
 _env_gemini_models = os.environ.get("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite").strip()
 GEMINI_MODELS = [m.strip() for m in _env_gemini_models.split(",") if m.strip()]
 
-# Fast Batch & Circuit-Breaker Config (prevents 429 infinite loops)
+# Fast Batch & Circuit-Breaker Config (prevents 429 & hang loops)
 TRANSLATE_BATCH_SIZE = max(10, min(40, int(os.environ.get("TRANSLATE_BATCH_SIZE", "30"))))
 TRANSLATE_LINE_RETRIES = max(1, min(2, int(os.environ.get("TRANSLATE_LINE_RETRIES", "1"))))
-MAX_SINGLE_AI_PER_BATCH = 5
-AI_TIMEOUT_SEC = 60
+MAX_SINGLE_AI_PER_BATCH = 3
+AI_TIMEOUT_SEC = 35
+FALLBACK_TIMEOUT_SEC = 12
 
 PROVIDER_STATE = {
     "gemini": {"cooldown_until": 0.0, "consec_429": 0, "consec_err": 0, "circuit_open": False, "last_error": ""},
@@ -88,6 +99,8 @@ PROVIDER_STATE = {
     "mymemory": {"cooldown_until": 0.0, "consec_429": 0, "consec_err": 0, "circuit_open": False, "last_error": ""},
 }
 TRANSLATION_CACHE = {}
+
+RUN_STATUS = {"stage": "init", "detail": ""}
 
 # Optional Intro/Outro copy (off by default via USE_INTRO_OUTRO="0")
 FIXED_INTRO_TITLE = "AI DUBBED DISCLAIMER"
@@ -113,11 +126,26 @@ FIXED_OUTRO_VOICE_HI = (
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 PURE_NUM_RE = re.compile(r"^[\d\s.,!?:;\-]+$")
+SPEAKABLE_RE = re.compile(r"[a-zA-Z0-9\u0900-\u097F]")
 GLOSSARY_KEYWORDS = (
     "长老", "宗", "门", "派", "家", "师", "叔", "哥", "姐", "弟", "妹",
     "小", "老", "坊", "殿", "房", "院", "丹", "草", "佩", "气", "管事",
     "化名", "毒", "机油", "煤气", "减压",
 )
+
+
+def set_status(stage, detail=""):
+    RUN_STATUS["stage"] = stage
+    RUN_STATUS["detail"] = detail
+
+
+def check_deadline(stage_label=""):
+    if time.time() >= DEADLINE_TS:
+        elapsed = (time.time() - RUN_START_TS) / 60.0
+        raise TimeoutError(
+            f"Soft time limit reached ({elapsed:.1f}/{MAX_RUNTIME_MIN} min) during "
+            f"{stage_label or RUN_STATUS['stage']}. Saved checkpoints uploaded to Artifacts."
+        )
 
 
 def has_cjk(text):
@@ -137,7 +165,7 @@ def _parse_retry_after(resp):
     try:
         ra = (resp.headers.get("Retry-After") or "").strip()
         if ra.isdigit():
-            return min(float(ra), 60.0)
+            return min(float(ra), 45.0)
     except Exception:
         pass
     return 0.0
@@ -152,10 +180,8 @@ def _provider_has_credentials(name):
         return bool(OPENROUTER_API_KEY)
     if name == "cloudflare":
         return bool(CF_ACCOUNT_ID and CF_API_TOKEN)
-    if name == "google_tx":
-        return GoogleTranslator is not None
-    if name == "mymemory":
-        return MyMemoryTranslator is not None
+    if name in ("google_tx", "mymemory"):
+        return True
     return False
 
 
@@ -176,7 +202,6 @@ def _mark_provider_fail(name, err_msg, status_code=None, retry_after=0.0):
     st = PROVIDER_STATE[name]
     st["last_error"] = err_msg
 
-    # Immediate permanent disable on auth/missing-model errors
     if status_code in (401, 403):
         st["circuit_open"] = True
         print(f"[Circuit Open] {name}: {err_msg} (check API key/permissions)")
@@ -188,23 +213,23 @@ def _mark_provider_fail(name, err_msg, status_code=None, retry_after=0.0):
 
     if status_code == 429:
         st["consec_429"] += 1
-        max_429 = 2 if name == "cloudflare" else 3
+        max_429 = 2
         if st["consec_429"] >= max_429:
             st["circuit_open"] = True
             print(f"[Circuit Open] {name}: Repeated HTTP 429 ({err_msg}). Disabling for rest of run.")
             return
-        cool = max(15.0 * st["consec_429"], min(retry_after, 60.0))
+        cool = max(12.0 * st["consec_429"], min(retry_after, 45.0))
         st["cooldown_until"] = time.time() + cool
         print(f"[Cooldown] {name}: HTTP 429 -> pausing {int(cool)}s ({st['consec_429']}/{max_429})")
         return
 
     st["consec_err"] += 1
-    if st["consec_err"] >= 4:
+    if st["consec_err"] >= 3:
         st["circuit_open"] = True
         print(f"[Circuit Open] {name}: Repeated errors ({err_msg}). Disabling for rest of run.")
         return
-    st["cooldown_until"] = time.time() + 10.0
-    print(f"[Cooldown] {name}: {err_msg} -> pausing 10s ({st['consec_err']}/4)")
+    st["cooldown_until"] = time.time() + 8.0
+    print(f"[Cooldown] {name}: {err_msg} -> pausing 8s ({st['consec_err']}/3)")
 
 
 def any_ai_ready():
@@ -215,16 +240,21 @@ def gemini_available():
     return _provider_ready("gemini")
 
 
-def save_failure_diagnostics(stage, exc):
+def save_failure_diagnostics(stage, exc, detail=""):
     """Save sanitized error details for artifact upload and review."""
     os.makedirs(WORK_DIR, exist_ok=True)
     tb = traceback.format_exc()
+    elapsed_min = (time.time() - RUN_START_TS) / 60.0
     report = {
         "stage": stage,
+        "detail": detail or RUN_STATUS.get("detail", ""),
+        "elapsed_minutes": round(elapsed_min, 2),
         "target_lang": TARGET_LANG,
         "src_lang": SRC_LANG,
         "whisper_model": WHISPER_MODEL_SIZE,
+        "part_minutes": PART_MINUTES,
         "start_part": START_PART,
+        "use_separator": USE_SEPARATOR,
         "provider_state": PROVIDER_STATE,
         "error": str(exc),
         "traceback_tail": tb[-3500:],
@@ -234,23 +264,38 @@ def save_failure_diagnostics(stage, exc):
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
     with open(summary_path, "w", encoding="utf-8") as f:
-        f.write(f"Stage: {stage}\n")
-        f.write(f"Part: {START_PART} | Src: {SRC_LANG} -> Target: {TARGET_LANG}\n")
-        f.write(f"Whisper: {WHISPER_MODEL_SIZE} | Separator: {USE_SEPARATOR}\n")
+        f.write(f"Stage: {stage} ({report['detail']})\n")
+        f.write(f"Elapsed: {elapsed_min:.1f} min / limit {MAX_RUNTIME_MIN} min\n")
+        f.write(f"Part: {START_PART} ({PART_MINUTES} min) | Src: {SRC_LANG} -> Target: {TARGET_LANG}\n")
+        f.write(f"Whisper: {WHISPER_MODEL_SIZE} (beam={WHISPER_BEAM_SIZE}, word_ts={WORD_TIMESTAMPS}) | Separator: {USE_SEPARATOR}\n")
         f.write(f"Provider State: {json.dumps(PROVIDER_STATE, ensure_ascii=False)}\n")
         f.write(f"Error: {exc}\n\n")
         f.write(tb[-2500:])
 
 
-def run_cmd(cmd):
-    res = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+def _handle_termination_signal(signum, _frame):
+    sig_name = f"Signal {signum}"
+    save_failure_diagnostics(
+        RUN_STATUS.get("stage", "unknown"),
+        RuntimeError(f"Terminated by {sig_name} (cancelled or timeout reached)."),
+        detail=RUN_STATUS.get("detail", ""),
     )
+    sys.exit(128 + signum)
+
+
+def run_cmd(cmd, timeout=CMD_TIMEOUT_SEC):
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Command timed out after {timeout}s: {' '.join(cmd[:6])}...")
     if res.returncode != 0:
         raise RuntimeError(f"Command failed: {' '.join(cmd)}\n{res.stderr[-1500:]}")
     return res.stdout
@@ -263,62 +308,98 @@ def get_duration(file_path):
         "-of", "default=noprint_wrappers=1:nokey=1",
         file_path,
     ]
-    return float(run_cmd(cmd).strip())
+    return float(run_cmd(cmd, timeout=60).strip())
 
 
-def has_audible_audio(file_path, min_mean_db=-55.0):
-    """Per-line verification: checks if audio file actually has sound (not silent)."""
-    if not os.path.exists(file_path) or os.path.getsize(file_path) < 300:
+def has_audio_stream(video_path):
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", "a",
+        "-show_entries", "stream=index",
+        "-of", "csv=p=0",
+        video_path,
+    ]
+    try:
+        return bool(run_cmd(cmd, timeout=30).strip())
+    except Exception:
         return False
-    res = subprocess.run(
-        [
-            "ffmpeg", "-i", file_path,
-            "-af", "volumedetect",
-            "-vn", "-sn", "-dn",
-            "-f", "null", os.devnull,
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    m = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", res.stderr)
-    if not m:
-        return False
-    return float(m.group(1)) > min_mean_db
 
 
 def separate_instrumental_audio(part_mp4, part_dir):
-    """Demucs se original vocals alag karke sirf BGM/SFX (no_vocals) nikalta hai."""
-    raw_wav = os.path.join(part_dir, "sep_input.wav")
-    run_cmd(["ffmpeg", "-y", "-i", part_mp4, "-vn", "-ac", "2", "-ar", "44100", raw_wav])
+    """Chunked Demucs separation: 5-min WAV chunks, CPU threads, --shifts 0, low RAM & disk."""
+    chunk_dir = os.path.join(part_dir, "demucs_chunks")
+    os.makedirs(chunk_dir, exist_ok=True)
+    chunk_pattern = os.path.join(chunk_dir, "in_%03d.wav")
 
-    sep_out = os.path.join(part_dir, "demucs_out")
-    os.makedirs(sep_out, exist_ok=True)
-    print(f"Separating vocals with Demucs ({DEMUCS_MODEL}, two-stems=vocals)...")
+    print(f"Splitting audio into {DEMUCS_CHUNK_SEC // 60}-min chunks for Demucs...")
     run_cmd([
-        "demucs",
-        "-n", DEMUCS_MODEL,
-        "--two-stems", "vocals",
-        "-o", sep_out,
-        raw_wav,
-    ])
+        "ffmpeg", "-y", "-i", part_mp4,
+        "-vn", "-ac", "2", "-ar", "44100",
+        "-f", "segment", "-segment_time", str(DEMUCS_CHUNK_SEC),
+        "-reset_timestamps", "1",
+        chunk_pattern,
+    ], timeout=300)
 
-    base_name = os.path.splitext(os.path.basename(raw_wav))[0]
-    no_vocals_path = os.path.join(sep_out, DEMUCS_MODEL, base_name, "no_vocals.wav")
-    if not os.path.exists(no_vocals_path):
-        for root, _, files in os.walk(sep_out):
-            if "no_vocals.wav" in files:
-                no_vocals_path = os.path.join(root, "no_vocals.wav")
-                break
-    if not os.path.exists(no_vocals_path):
-        raise RuntimeError("Demucs no_vocals.wav not found.")
+    chunks = sorted(
+        os.path.join(chunk_dir, f) for f in os.listdir(chunk_dir)
+        if f.startswith("in_") and f.endswith(".wav")
+    )
+    if not chunks:
+        raise RuntimeError("No audio chunks produced for Demucs.")
+
+    jobs = max(1, os.cpu_count() or 2)
+    clean_chunks = []
+    for idx, ch_wav in enumerate(chunks, 1):
+        check_deadline(f"demucs chunk {idx}/{len(chunks)}")
+        set_status("demucs", f"chunk {idx}/{len(chunks)}")
+        sep_out = os.path.join(chunk_dir, f"sep_{idx:03d}")
+        os.makedirs(sep_out, exist_ok=True)
+
+        t0 = time.time()
+        print(f"[Demucs] Processing chunk {idx}/{len(chunks)} (threads={jobs}, shifts=0)...")
+        run_cmd([
+            "demucs",
+            "-n", DEMUCS_MODEL,
+            "--two-stems", "vocals",
+            "--shifts", "0",
+            "-j", str(jobs),
+            "-o", sep_out,
+            ch_wav,
+        ], timeout=1200)
+
+        base_name = os.path.splitext(os.path.basename(ch_wav))[0]
+        no_vocals = os.path.join(sep_out, DEMUCS_MODEL, base_name, "no_vocals.wav")
+        if not os.path.exists(no_vocals):
+            for root, _, files in os.walk(sep_out):
+                if "no_vocals.wav" in files:
+                    no_vocals = os.path.join(root, "no_vocals.wav")
+                    break
+        if not os.path.exists(no_vocals):
+            raise RuntimeError(f"Demucs no_vocals.wav missing for chunk {idx}.")
+
+        clean_ch = os.path.join(chunk_dir, f"clean_{idx:03d}.wav")
+        shutil.move(no_vocals, clean_ch)
+        clean_chunks.append(clean_ch)
+
+        shutil.rmtree(sep_out, ignore_errors=True)
+        if os.path.exists(ch_wav):
+            os.remove(ch_wav)
+        print(f"[Demucs] Chunk {idx}/{len(chunks)} done in {(time.time() - t0) / 60:.1f} min")
+
+    concat_list = os.path.join(chunk_dir, "concat.txt")
+    with open(concat_list, "w", encoding="utf-8") as f:
+        for p in clean_chunks:
+            esc = os.path.abspath(p).replace("'", "'\\''")
+            f.write(f"file '{esc}'\n")
 
     clean_bg_wav = os.path.join(part_dir, "bg_instrumental.wav")
-    run_cmd(["ffmpeg", "-y", "-i", no_vocals_path, "-ar", "44100", "-ac", "2", clean_bg_wav])
-    if os.path.exists(raw_wav):
-        os.remove(raw_wav)
+    run_cmd([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", concat_list, "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
+        clean_bg_wav,
+    ], timeout=300)
+
+    shutil.rmtree(chunk_dir, ignore_errors=True)
     return clean_bg_wav
 
 
@@ -349,16 +430,23 @@ def download_video(url, out_path):
     file_id = extract_drive_id(url)
     for attempt in range(3):
         try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
             if file_id:
                 gdown.download(id=file_id, output=out_path, quiet=False)
             else:
                 gdown.download(url, output=out_path, quiet=False, fuzzy=True)
             if os.path.exists(out_path) and os.path.getsize(out_path) >= 10000:
-                return
+                dur = get_duration(out_path)
+                if dur > 1.0:
+                    size_mb = os.path.getsize(out_path) / (1024 * 1024)
+                    print(f"Download verified: {size_mb:.1f} MB, {dur / 60:.1f} min")
+                    return
+                raise RuntimeError("Downloaded file has invalid duration (maybe Drive HTML error page).")
         except Exception as e:
             print(f"[Download Warning] attempt {attempt + 1}/3: {e}")
         time.sleep(3 * (attempt + 1))
-    raise RuntimeError("Video download failed or file is too small.")
+    raise RuntimeError("Video download failed or file is invalid (check Google Drive share link = Anyone with link).")
 
 
 def call_gemini_rest(parts, timeout=AI_TIMEOUT_SEC):
@@ -447,8 +535,27 @@ def _parse_json_id_map(raw_text):
             try:
                 parsed = json.loads(m.group(0))
             except Exception:
-                return {}
+                parsed = None
+        if parsed is None:
+            m2 = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            if m2:
+                try:
+                    parsed = json.loads(m2.group(0))
+                except Exception:
+                    return {}
+
     out = {}
+    if isinstance(parsed, dict):
+        for list_key in ("translations", "items", "data", "results"):
+            if isinstance(parsed.get(list_key), list):
+                parsed = parsed[list_key]
+                break
+        else:
+            for k, v in parsed.items():
+                if str(k).isdigit() and isinstance(v, str):
+                    out[int(k)] = v.strip()
+            return out
+
     if isinstance(parsed, list):
         for row in parsed:
             if isinstance(row, dict) and "id" in row and "text" in row:
@@ -552,7 +659,6 @@ def _get_ai_providers(prompt, timeout=AI_TIMEOUT_SEC):
 
 
 def call_multi_ai_text(prompt, timeout=AI_TIMEOUT_SEC):
-    """Single-attempt per ready provider — NO nested retry storms."""
     for name, fn in _get_ai_providers(prompt, timeout=timeout):
         raw = (fn() or "").strip()
         if raw:
@@ -561,12 +667,10 @@ def call_multi_ai_text(prompt, timeout=AI_TIMEOUT_SEC):
 
 
 def build_story_glossary(segments):
-    """Prioritize character names, elder titles, sects, and key terms across the entire video."""
     glossary = {"characters": {}, "terms": {}}
     if not segments:
         return glossary
 
-    # Apply optional user overrides from GLOSSARY_EXTRA_JSON secret/env even if AI is unavailable
     if GLOSSARY_EXTRA_JSON:
         extra = _parse_json_obj(GLOSSARY_EXTRA_JSON)
         if isinstance(extra.get("characters"), dict):
@@ -618,7 +722,7 @@ Transcript excerpt:
 Return STRICT JSON object ONLY:
 {{"characters": {{"原文": "Fixed Name"}}, "terms": {{"原文": "accurate term"}}}}
 """
-    raw, provider = call_multi_ai_text(prompt, timeout=60)
+    raw, provider = call_multi_ai_text(prompt, timeout=45)
     if raw:
         parsed = _parse_json_obj(raw)
         if isinstance(parsed.get("characters"), dict):
@@ -641,7 +745,6 @@ Return STRICT JSON object ONLY:
 
 
 def format_glossary_block(glossary, batch_texts=None):
-    """Always include EVERY glossary entry appearing in the current batch, plus top recurring entries."""
     if not glossary:
         return "None."
     chars = glossary.get("characters") or {}
@@ -688,7 +791,6 @@ def get_translation_rules():
 
 
 def enforce_translation_rules(src, text):
-    """Deterministic cleanup for currency, known mis-translations, and stutter artifacts."""
     out = re.sub(r"\s+", " ", (text or "")).strip()
     if not out:
         return ""
@@ -722,24 +824,72 @@ def enforce_translation_rules(src, text):
     return re.sub(r"\s+", " ", out).strip()
 
 
-def _gt_one(txt, src_lang, target):
+def _gt_http_one(txt, src_lang, target):
+    """Direct Google Translate HTTP call with strict socket timeout (never hangs)."""
+    url = "https://translate.googleapis.com/translate_a/single"
+    params = {
+        "client": "gtx",
+        "sl": src_lang,
+        "tl": target,
+        "dt": "t",
+        "q": txt,
+    }
     try:
-        out = GoogleTranslator(source=src_lang, target=target).translate(txt)
-        return (out or "").strip(), ""
+        r = requests.get(
+            url,
+            params=params,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=FALLBACK_TIMEOUT_SEC,
+        )
+        if r.status_code != 200:
+            return "", f"HTTP {r.status_code}", r.status_code
+        data = r.json()
+        if not isinstance(data, list) or not data or not isinstance(data[0], list):
+            return "", "Invalid JSON", None
+        translated = "".join(str(part[0]) for part in data[0] if isinstance(part, list) and part and part[0])
+        return translated.strip(), "", 200
     except Exception as e:
-        return "", str(e)
+        return "", str(e), None
 
 
-def _mm_one(txt, src_lang, target):
+def _mm_http_one(txt, src_lang, target):
+    """Direct MyMemory HTTP call with strict socket timeout."""
+    url = "https://api.mymemory.translated.net/get"
+    params = {"q": txt, "langpair": f"{src_lang}|{target}"}
     try:
-        out = MyMemoryTranslator(source=src_lang, target=target).translate(txt)
-        return (out or "").strip(), ""
+        r = requests.get(url, params=params, timeout=FALLBACK_TIMEOUT_SEC)
+        if r.status_code != 200:
+            return "", f"HTTP {r.status_code}", r.status_code
+        data = r.json()
+        resp_status = int(data.get("responseStatus", 200) or 200)
+        out = (data.get("responseData", {}).get("translatedText") or "").strip()
+        if resp_status == 429 or "USED ALL AVAILABLE" in out.upper() or "MYMEMORY WARNING" in out.upper():
+            return "", "MyMemory quota exhausted", 429
+        return out, "", resp_status
     except Exception as e:
-        return "", str(e)
+        return "", str(e), None
+
+
+def _pack_chunks_by_chars(lines, max_lines=10, max_chars=750):
+    chunks = []
+    cur = []
+    cur_len = 0
+    for ln in lines:
+        clean = re.sub(r"\s+", " ", ln).strip()
+        add_len = len(clean) + 1
+        if cur and (len(cur) >= max_lines or cur_len + add_len > max_chars):
+            chunks.append(cur)
+            cur = []
+            cur_len = 0
+        cur.append(clean)
+        cur_len += add_len
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 
 def translate_fallback_batch(src_texts):
-    """Fast chunked GoogleTranslator + parallel backup fallback (finishes 1000 lines in ~30s)."""
+    """Fast timeout-safe Google Translate + MyMemory fallback (no ThreadPool storm)."""
     results = {}
     unique = []
     seen = set()
@@ -759,24 +909,20 @@ def translate_fallback_batch(src_texts):
     target = "en" if TARGET_LANG == "en" else "hi"
     src_lang = "zh-CN" if DETECTED_SRC_LANG.startswith("zh") else ("auto" if DETECTED_SRC_LANG in ("", "auto") else DETECTED_SRC_LANG)
 
-    # Step 1: Fast chunked newline translation via GoogleTranslator
+    # Step 1: Safe chunked newline translation with strict timeout
     if _provider_ready("google_tx"):
-        chunk_size = 12
-        for i in range(0, len(unique), chunk_size):
+        for chunk in _pack_chunks_by_chars(unique, max_lines=10, max_chars=750):
             if not _provider_ready("google_tx"):
                 break
-            chunk = unique[i:i + chunk_size]
-            clean_chunk = [re.sub(r"\s+", " ", c).strip() for c in chunk]
-            joined = "\n".join(clean_chunk)
-            out, err = _gt_one(joined, src_lang, target)
+            joined = "\n".join(chunk)
+            out, err, code = _gt_http_one(joined, src_lang, target)
             if err:
-                is_429 = ("429" in err) or ("too many" in err.lower())
-                _mark_provider_fail("google_tx", f"GoogleTx: {err[:120]}", status_code=(429 if is_429 else None))
-                if is_429:
+                _mark_provider_fail("google_tx", f"GoogleTx: {err[:120]}", status_code=code)
+                if code == 429:
                     break
                 continue
             _mark_provider_ok("google_tx")
-            lines = [ln.strip() for ln in out.splitlines()]
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
             if len(lines) == len(chunk):
                 for src, tr in zip(chunk, lines):
                     cleaned = enforce_translation_rules(src, tr)
@@ -784,50 +930,53 @@ def translate_fallback_batch(src_texts):
                         results[src] = cleaned
                         TRANSLATION_CACHE[src] = cleaned
 
-        # Parallel single-line retry ONLY for lines missed by chunk alignment
+        # Small wave retry ONLY for missed lines; checks circuit breaker between waves
         missed = [t for t in unique if t not in results]
-        if missed and _provider_ready("google_tx"):
-            with ThreadPoolExecutor(max_workers=4) as ex:
-                futs = [(src, ex.submit(_gt_one, src, src_lang, target)) for src in missed]
+        wave_size = 4
+        for w_start in range(0, len(missed), wave_size):
+            if not _provider_ready("google_tx"):
+                break
+            wave = missed[w_start:w_start + wave_size]
+            with ThreadPoolExecutor(max_workers=len(wave)) as ex:
+                futs = [(src, ex.submit(_gt_http_one, src, src_lang, target)) for src in wave]
                 for src, fut in futs:
-                    out, err = fut.result()
+                    out, err, code = fut.result()
                     if err:
-                        is_429 = ("429" in err) or ("too many" in err.lower())
-                        _mark_provider_fail("google_tx", f"GoogleTx: {err[:120]}", status_code=(429 if is_429 else None))
+                        _mark_provider_fail("google_tx", f"GoogleTx: {err[:120]}", status_code=code)
                         continue
                     cleaned = enforce_translation_rules(src, out)
                     if cleaned and not has_cjk(cleaned):
+                        _mark_provider_ok("google_tx")
                         results[src] = cleaned
                         TRANSLATION_CACHE[src] = cleaned
 
-    # Step 2: MyMemory backup ONLY for any remaining unresolved lines
+    # Step 2: Small-wave MyMemory fallback ONLY for remaining unresolved lines
     still_missed = [t for t in unique if t not in results]
     if still_missed and _provider_ready("mymemory"):
         mm_src = "zh-CN" if DETECTED_SRC_LANG.startswith("zh") else DETECTED_SRC_LANG
         mm_tgt = "en-US" if target == "en" else "hi-IN"
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            futs = [(src, ex.submit(_mm_one, src, mm_src, mm_tgt)) for src in still_missed]
-            for src, fut in futs:
-                if not _provider_ready("mymemory"):
-                    break
-                out, err = fut.result()
-                if err:
-                    if ("USED ALL AVAILABLE" in err.upper()) or ("429" in err):
-                        PROVIDER_STATE["mymemory"]["circuit_open"] = True
-                        PROVIDER_STATE["mymemory"]["last_error"] = err[:120]
-                        print("[Circuit Open] mymemory: free quota exhausted.")
-                    else:
-                        _mark_provider_fail("mymemory", f"MyMemory: {err[:120]}")
-                    continue
-                if "MYMEMORY WARNING" in out.upper():
-                    PROVIDER_STATE["mymemory"]["circuit_open"] = True
-                    PROVIDER_STATE["mymemory"]["last_error"] = "MyMemory daily quota exhausted"
-                    print("[Circuit Open] mymemory: free quota exhausted.")
-                    continue
-                cleaned = enforce_translation_rules(src, out)
-                if cleaned and not has_cjk(cleaned):
-                    results[src] = cleaned
-                    TRANSLATION_CACHE[src] = cleaned
+        wave_size = 2
+        for w_start in range(0, len(still_missed), wave_size):
+            if not _provider_ready("mymemory"):
+                break
+            wave = still_missed[w_start:w_start + wave_size]
+            with ThreadPoolExecutor(max_workers=len(wave)) as ex:
+                futs = [(src, ex.submit(_mm_http_one, src[:450], mm_src, mm_tgt)) for src in wave]
+                for src, fut in futs:
+                    out, err, code = fut.result()
+                    if err:
+                        if code == 429:
+                            PROVIDER_STATE["mymemory"]["circuit_open"] = True
+                            PROVIDER_STATE["mymemory"]["last_error"] = err[:120]
+                            print("[Circuit Open] mymemory: free quota exhausted.")
+                        else:
+                            _mark_provider_fail("mymemory", f"MyMemory: {err[:120]}")
+                        continue
+                    cleaned = enforce_translation_rules(src, out)
+                    if cleaned and not has_cjk(cleaned):
+                        _mark_provider_ok("mymemory")
+                        results[src] = cleaned
+                        TRANSLATION_CACHE[src] = cleaned
 
     return results
 
@@ -868,7 +1017,7 @@ def translate_single_line_with_retry(
     for _ in range(TRANSLATE_LINE_RETRIES):
         if not any_ai_ready():
             break
-        raw, provider = call_multi_ai_text(prompt, timeout=35)
+        raw, provider = call_multi_ai_text(prompt, timeout=20)
         if raw:
             line = raw.splitlines()[0].strip().strip('"').strip("'")
             line = enforce_translation_rules(src_text, line)
@@ -879,18 +1028,42 @@ def translate_single_line_with_retry(
     return "", "failed"
 
 
+def split_long_segment(seg, max_dur=11.0):
+    """Lightweight punctuation split when word_timestamps=False."""
+    dur = float(seg["end"]) - float(seg["start"])
+    txt = (seg.get("src_text") or "").strip()
+    if dur <= max_dur or len(txt) < 12:
+        return [seg]
+    parts = [p.strip() for p in re.split(r"(?<=[。！？.!?;；])", txt) if p.strip()]
+    if len(parts) <= 1:
+        parts = [p.strip() for p in re.split(r"(?<=[，,])", txt) if p.strip()]
+    if len(parts) <= 1:
+        return [seg]
+    total_chars = sum(len(p) for p in parts)
+    if total_chars == 0:
+        return [seg]
+    out = []
+    cur_t = float(seg["start"])
+    for idx, p in enumerate(parts):
+        frac = len(p) / total_chars
+        en_t = float(seg["end"]) if idx == len(parts) - 1 else min(float(seg["end"]), cur_t + dur * frac)
+        if en_t > cur_t + 0.15:
+            out.append({"start": round(cur_t, 3), "end": round(en_t, 3), "src_text": p})
+            cur_t = en_t
+    return out or [seg]
+
+
 def refine_segment_from_words(seg, max_seg_dur=10.0, pause_split_sec=0.80):
-    """Tighten Whisper timestamps with word_timestamps without over-splitting into tiny fragments."""
     words = list(getattr(seg, "words", None) or [])
     if not words:
         txt = (seg.text or "").strip()
         if not txt:
             return []
-        return [{
+        return split_long_segment({
             "start": round(float(seg.start), 3),
             "end": round(float(seg.end), 3),
             "src_text": txt,
-        }]
+        })
 
     groups = []
     cur_words = []
@@ -927,7 +1100,6 @@ def refine_segment_from_words(seg, max_seg_dur=10.0, pause_split_sec=0.80):
 
 
 def merge_short_segments(segments, max_gap=0.35, min_dur=0.8, max_merged_dur=9.0):
-    """Merge tiny consecutive fragments so API calls stay low and speech flows naturally."""
     if not segments:
         return []
     merged = [dict(segments[0])]
@@ -946,7 +1118,7 @@ def merge_short_segments(segments, max_gap=0.35, min_dur=0.8, max_merged_dur=9.0
     return merged
 
 
-def transcribe_with_whisper(audio_wav):
+def transcribe_with_whisper(audio_wav, total_dur):
     global DETECTED_SRC_LANG
     model = get_whisper_model()
     lang_arg = None if SRC_LANG == "auto" else SRC_LANG
@@ -954,22 +1126,33 @@ def transcribe_with_whisper(audio_wav):
 
     print(
         f"Transcribing with faster-whisper ({WHISPER_MODEL_SIZE}, "
-        f"lang={SRC_LANG}, word_timestamps=True, condition_on_previous_text=False)..."
+        f"beam={WHISPER_BEAM_SIZE}, best_of=1, temp=0.0, vad=True, word_ts={WORD_TIMESTAMPS})..."
     )
-    segments, info = model.transcribe(
-        audio_wav,
-        language=lang_arg,
-        beam_size=5,
-        best_of=5,
-        temperature=(0.0, 0.2, 0.4),
-        vad_filter=False,
-        word_timestamps=True,
-        condition_on_previous_text=False,
-        no_speech_threshold=0.6,
-        log_prob_threshold=-1.0,
-        compression_ratio_threshold=2.2,
-        initial_prompt=init_prompt,
-    )
+
+    def _run_transcribe(use_vad):
+        kwargs = {
+            "language": lang_arg,
+            "beam_size": WHISPER_BEAM_SIZE,
+            "best_of": 1,
+            "temperature": 0.0,
+            "vad_filter": use_vad,
+            "word_timestamps": WORD_TIMESTAMPS,
+            "condition_on_previous_text": False,
+            "no_speech_threshold": 0.6,
+            "log_prob_threshold": -1.0,
+            "compression_ratio_threshold": 2.2,
+            "initial_prompt": init_prompt,
+        }
+        if use_vad:
+            kwargs["vad_parameters"] = {"min_silence_duration_ms": 500, "speech_pad_ms": 200}
+        return model.transcribe(audio_wav, **kwargs)
+
+    try:
+        segments, info = _run_transcribe(use_vad=True)
+    except Exception as e:
+        print(f"[Whisper VAD Warning] Retrying with vad_filter=False ({e})")
+        segments, info = _run_transcribe(use_vad=False)
+
     DETECTED_SRC_LANG = (info.language or "zh").strip().lower()
     print(f"Detected language: {DETECTED_SRC_LANG} ({info.language_probability:.2f})")
 
@@ -977,8 +1160,18 @@ def transcribe_with_whisper(audio_wav):
     last_norm = ""
     last_end = -10.0
     dropped_hallucinations = 0
+    next_log_t = 300.0
+    total_min = max(0.1, total_dur / 60.0)
 
     for seg in segments:
+        check_deadline("whisper transcription")
+        if seg.end >= next_log_t:
+            pct = min(100.0, (seg.end / max(1.0, total_dur)) * 100.0)
+            msg = f"{seg.end / 60:.1f}/{total_min:.1f} min ({pct:.0f}%) | {len(results)} lines"
+            set_status("whisper", msg)
+            print(f"[Whisper Progress] {msg}")
+            next_log_t = seg.end + 300.0
+
         no_sp = float(getattr(seg, "no_speech_prob", 0.0))
         avg_lp = float(getattr(seg, "avg_logprob", 0.0))
         raw_txt = (getattr(seg, "text", "") or "").strip()
@@ -1062,7 +1255,7 @@ Return STRICT JSON array ONLY with the SAME "id" values:
     return {}, "none"
 
 
-def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE):
+def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE, checkpoint_path=None):
     translated = []
     total = len(segments)
     ai_count = 0
@@ -1070,8 +1263,10 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE):
     raw_kept = 0
     dedup_fixed = 0
 
-    for start_idx in range(0, total, batch_size):
+    for batch_num, start_idx in enumerate(range(0, total, batch_size), 1):
+        check_deadline("translation")
         batch = segments[start_idx:start_idx + batch_size]
+        set_status("translation", f"{start_idx}/{total} lines")
         uncached_texts = [
             s["src_text"] for s in batch
             if s.get("src_text") and (s["src_text"] not in TRANSLATION_CACHE or has_cjk(TRANSLATION_CACHE[s["src_text"]]))
@@ -1088,18 +1283,16 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE):
                 if cand_check and not has_cjk(cand_check):
                     ai_hits += 1
 
-        # If ALL AI providers failed/circuit-opened on this batch, jump straight to fast batch fallback
         fb_map = {}
         if uncached_texts and ai_hits == 0:
-            print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via fast batch fallback...")
+            print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via fast HTTP fallback...")
             fb_map = translate_fallback_batch(uncached_texts)
             provider_used = "backup"
 
         single_ai_used = 0
         extra_fb_needed = []
-
-        # First pass for this batch
         batch_resolved = []
+
         for local_i, seg in enumerate(batch):
             global_i = start_idx + local_i
             src = (seg.get("src_text") or "").strip()
@@ -1114,7 +1307,7 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE):
 
             if src in TRANSLATION_CACHE and not has_cjk(TRANSLATION_CACHE[src]):
                 out_text = enforce_translation_rules(src, TRANSLATION_CACHE[src])
-                src_tag = "backup" if provider_used == "backup" else "cache"
+                src_tag = "backup" if src in fb_map else "cache"
                 if src in fb_map:
                     fallback_count += 1
                 batch_resolved.append({
@@ -1177,7 +1370,6 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE):
                     "start": seg["start"], "end": seg["end"], "src_text": src, "text": "", "source": "pending"
                 })
 
-        # Resolve any leftover lines via batch fallback in one pass
         if extra_fb_needed:
             pending_texts = [batch_resolved[idx]["src_text"] for idx in extra_fb_needed]
             extra_map = translate_fallback_batch(pending_texts)
@@ -1195,8 +1387,11 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE):
                     batch_resolved[idx]["source"] = "raw"
 
         translated.extend(batch_resolved)
+        if checkpoint_path and (batch_num % 5 == 0):
+            with open(checkpoint_path, "w", encoding="utf-8") as f:
+                json.dump(translated, f, ensure_ascii=False, indent=2)
         if provider_used == "gemini" and gemini_available():
-            time.sleep(0.35)
+            time.sleep(0.25)
 
     print(
         f"Translated {len(translated)}/{total} lines "
@@ -1274,7 +1469,7 @@ Return STRICT JSON ONLY (no markdown fences) with these exact keys:
 }}
 """
         try:
-            raw = call_gemini_rest([{"text": prompt}], timeout=60).strip()
+            raw = call_gemini_rest([{"text": prompt}], timeout=40).strip()
             parsed = _parse_json_obj(raw)
             data = {**fallback_data, **parsed} if parsed else fallback_data
         except Exception as e:
@@ -1298,7 +1493,7 @@ def generate_ai_thumbnail_bg(prompt, out_path):
     url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-1-schnell"
     headers = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"}
     try:
-        r = requests.post(url, headers=headers, json={"prompt": prompt, "steps": 8}, timeout=60)
+        r = requests.post(url, headers=headers, json={"prompt": prompt, "steps": 8}, timeout=45)
         if r.status_code == 200:
             img_b64 = r.json().get("result", {}).get("image")
             if img_b64:
@@ -1322,7 +1517,7 @@ def make_thumbnail(video_path, hook_text, thumb_prompt, out_jpg):
         frame_jpg = out_jpg + ".frame.jpg"
         dur = get_duration(video_path)
         seek_t = min(max(dur * 0.25, 5.0), max(dur - 5.0, 0.0))
-        run_cmd(["ffmpeg", "-y", "-ss", str(seek_t), "-i", video_path, "-frames:v", "1", "-q:v", "2", frame_jpg])
+        run_cmd(["ffmpeg", "-y", "-ss", str(seek_t), "-i", video_path, "-frames:v", "1", "-q:v", "2", frame_jpg], timeout=60)
         img = Image.open(frame_jpg).convert("RGB").resize((1280, 720))
         if os.path.exists(frame_jpg):
             os.remove(frame_jpg)
@@ -1363,7 +1558,6 @@ def make_thumbnail(video_path, hook_text, thumb_prompt, out_jpg):
 
 
 def clean_tts_text(text):
-    """Apply TTS-only pronunciation fixes without altering the saved script."""
     if not text:
         return ""
     out = text
@@ -1378,23 +1572,46 @@ def clean_tts_text(text):
     return re.sub(r"\s+", " ", re.sub(pattern, " ", out)).strip()
 
 
+def _decode_mp3_to_pcm(raw_mp3, sr_target=24000, af=None, max_dur=None):
+    """Single-subprocess decode straight to float32 numpy array (zero WAV temp files)."""
+    cmd = ["ffmpeg", "-v", "error", "-i", raw_mp3]
+    if af:
+        cmd.extend(["-af", af])
+    if max_dur is not None:
+        cmd.extend(["-t", f"{max_dur:.3f}"])
+    cmd.extend(["-ar", str(sr_target), "-ac", "1", "-f", "f32le", "pipe:1"])
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if res.returncode != 0 or not res.stdout:
+        return None
+    n_bytes = len(res.stdout) - (len(res.stdout) % 4)
+    if n_bytes <= 0:
+        return None
+    return np.frombuffer(res.stdout[:n_bytes], dtype=np.float32).copy()
+
+
 async def tts_one(text, out_mp3):
+    """Timeout-safe Edge-TTS call (no blocking ffmpeg inside event loop)."""
     clean = clean_tts_text(text)
-    if not clean or len(clean) < 2:
+    if not clean or not SPEAKABLE_RE.search(clean):
         return False
-    for attempt in range(3):
+    for attempt in range(TTS_RETRIES):
         try:
-            await edge_tts.Communicate(clean, VOICE).save(out_mp3)
-            if has_audible_audio(out_mp3):
+            await asyncio.wait_for(
+                edge_tts.Communicate(clean, VOICE).save(out_mp3),
+                timeout=TTS_TIMEOUT_SEC,
+            )
+            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) >= 400:
                 return True
+        except asyncio.TimeoutError:
+            print(f"[TTS Timeout] >{TTS_TIMEOUT_SEC}s attempt {attempt + 1}/{TTS_RETRIES}")
         except Exception as e:
-            print(f"[TTS Warning] attempt {attempt + 1}/3: {e}")
+            print(f"[TTS Warning] attempt {attempt + 1}/{TTS_RETRIES}: {e}")
         if os.path.exists(out_mp3):
             try:
                 os.remove(out_mp3)
             except OSError:
                 pass
-        await asyncio.sleep(0.8 * (attempt + 1))
+        await asyncio.sleep(0.6 * (attempt + 1))
     return False
 
 
@@ -1402,24 +1619,113 @@ async def _tts_batch_async(segments, temp_dir, concurrency=TTS_CONCURRENCY):
     sem = asyncio.Semaphore(concurrency)
     results = {}
     done = 0
+    ok_count = 0
+    consec_fail = 0
+    abort_tts = False
     total = len(segments)
 
     async def worker(idx, text):
-        nonlocal done
+        nonlocal done, ok_count, consec_fail, abort_tts
+        if abort_tts:
+            results[idx] = ""
+            return
+        if not SPEAKABLE_RE.search(clean_tts_text(text)):
+            results[idx] = ""
+            done += 1
+            if done % 100 == 0 or done == total:
+                msg = f"{done}/{total} lines ready (OK: {ok_count})"
+                set_status("tts", msg)
+                print(f"[TTS Progress] {msg}")
+            return
         raw_mp3 = os.path.join(temp_dir, f"s_{idx:05d}.mp3")
         async with sem:
+            if abort_tts or time.time() >= DEADLINE_TS:
+                results[idx] = ""
+                return
             ok = await tts_one(text, raw_mp3)
         results[idx] = raw_mp3 if ok else ""
         done += 1
+        if ok:
+            ok_count += 1
+            consec_fail = 0
+        else:
+            consec_fail += 1
+            if consec_fail >= 30:
+                abort_tts = True
+                print(f"[TTS Abort] {consec_fail} consecutive failures detected (IP block/network issue).")
         if done % 100 == 0 or done == total:
-            print(f"[TTS Progress] {done}/{total} lines ready")
+            msg = f"{done}/{total} lines ready (OK: {ok_count})"
+            set_status("tts", msg)
+            print(f"[TTS Progress] {msg}")
 
-    await asyncio.gather(*(worker(j, seg.get("text", "")) for j, seg in enumerate(segments)))
+    for start_i in range(0, total, 100):
+        check_deadline("edge-tts generation")
+        if abort_tts:
+            break
+        chunk = segments[start_i:start_i + 100]
+        await asyncio.gather(*(worker(start_i + k, seg.get("text", "")) for k, seg in enumerate(chunk)))
     return results
 
 
+def _fit_one_clip(args):
+    j, seg, raw_mp3, next_start, total_dur, sr_target = args
+    if not raw_mp3 or not os.path.exists(raw_mp3):
+        return j, 0, None
+
+    start_t = max(0.0, float(seg["start"]))
+    end_t = min(float(seg["end"]), total_dur)
+    try:
+        if start_t >= total_dur - 0.08 or end_t <= start_t + 0.08:
+            return j, 0, None
+
+        raw_slot_dur = max(0.20, end_t - start_t)
+        if next_start is not None:
+            allowed_until_next = next_start - start_t - 0.04
+            max_slot_dur = min(raw_slot_dur + 0.35, allowed_until_next)
+            max_slot_dur = max(0.25, min(max_slot_dur, total_dur - start_t - 0.05))
+        else:
+            max_slot_dur = max(0.20, total_dur - start_t - 0.10)
+
+        clip = _decode_mp3_to_pcm(raw_mp3, sr_target=sr_target)
+        if clip is None or len(clip) == 0:
+            return j, 0, None
+
+        tts_dur = len(clip) / float(sr_target)
+        if tts_dur <= 0.08:
+            return j, 0, None
+
+        rms_check = float(np.sqrt(np.mean(clip * clip)))
+        if rms_check < 0.002:
+            return j, 0, None
+
+        if tts_dur > max_slot_dur:
+            ratio = min(tts_dur / max_slot_dur, MAX_ATEMPO)
+            fade_st = max(0.0, max_slot_dur - 0.04)
+            af = f"atempo={ratio:.4f},afade=t=out:st={fade_st:.3f}:d=0.04"
+            fitted = _decode_mp3_to_pcm(raw_mp3, sr_target=sr_target, af=af, max_dur=max_slot_dur)
+            if fitted is not None and len(fitted) > 0:
+                clip = fitted
+
+        rms = float(np.sqrt(np.mean(clip * clip)))
+        peak = float(np.max(np.abs(clip)))
+        if rms > 0.004 and peak > 1e-4:
+            gain = min(0.14 / rms, 0.90 / peak, 2.5)
+            clip = clip * gain
+
+        start_sample = max(0, int(round(start_t * sr_target)))
+        return j, start_sample, clip
+    except Exception as e:
+        print(f"[Audio Place Warning] seg {j}: {e}")
+        return j, 0, None
+    finally:
+        if os.path.exists(raw_mp3):
+            try:
+                os.remove(raw_mp3)
+            except OSError:
+                pass
+
+
 def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
-    """Sample-accurate numpy timeline builder — zero sync drift, no spillover into next scenes."""
     sr_target = 24000
     total_samples = max(1, int(math.ceil(total_dur * sr_target)))
     timeline = np.zeros(total_samples, dtype=np.float32)
@@ -1429,94 +1735,39 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
         return
 
     segments = sorted(segments, key=lambda x: x["start"])
-    print(f"Generating {len(segments)} Edge-TTS lines (concurrency={TTS_CONCURRENCY})...")
+    print(f"Generating {len(segments)} Edge-TTS lines (concurrency={TTS_CONCURRENCY}, timeout={TTS_TIMEOUT_SEC}s)...")
     mp3_map = asyncio.run(_tts_batch_async(segments, temp_dir, concurrency=TTS_CONCURRENCY))
 
+    num_segs = len(segments)
     tts_ok_count = 0
     tts_fail_count = 0
-    num_segs = len(segments)
+    workers = max(2, os.cpu_count() or 2)
 
-    for j, seg in enumerate(segments):
-        raw_mp3 = mp3_map.get(j, "")
-        if not raw_mp3 or not os.path.exists(raw_mp3):
-            tts_fail_count += 1
-            continue
+    batch_sz = 100
+    for b_start in range(0, num_segs, batch_sz):
+        check_deadline("audio timeline assembly")
+        tasks = []
+        for j in range(b_start, min(b_start + batch_sz, num_segs)):
+            next_start = float(segments[j + 1]["start"]) if j + 1 < num_segs else None
+            tasks.append((j, segments[j], mp3_map.get(j, ""), next_start, total_dur, sr_target))
 
-        start_t = max(0.0, float(seg["start"]))
-        end_t = min(float(seg["end"]), total_dur)
-        if start_t >= total_dur - 0.08 or end_t <= start_t + 0.08:
-            os.remove(raw_mp3)
-            continue
-
-        raw_slot_dur = max(0.20, end_t - start_t)
-        if j + 1 < num_segs:
-            next_start = float(segments[j + 1]["start"])
-            allowed_until_next = next_start - start_t - 0.04
-            max_slot_dur = min(raw_slot_dur + 0.35, allowed_until_next)
-            max_slot_dur = max(0.25, min(max_slot_dur, total_dur - start_t - 0.05))
-        else:
-            max_slot_dur = max(0.20, total_dur - start_t - 0.10)
-
-        fitted_wav = os.path.join(temp_dir, f"f_{j:05d}.wav")
-        try:
-            tts_dur = get_duration(raw_mp3)
-            if tts_dur <= 0.08:
-                tts_fail_count += 1
-                continue
-
-            if tts_dur > max_slot_dur:
-                ratio = min(tts_dur / max_slot_dur, MAX_ATEMPO)
-                fade_st = max(0.0, max_slot_dur - 0.04)
-                af = f"atempo={ratio:.4f},afade=t=out:st={fade_st:.3f}:d=0.04"
-                run_cmd([
-                    "ffmpeg", "-y", "-i", raw_mp3,
-                    "-af", af,
-                    "-t", f"{max_slot_dur:.3f}",
-                    "-ar", str(sr_target), "-ac", "1", "-c:a", "pcm_s16le",
-                    fitted_wav,
-                ])
-            else:
-                run_cmd([
-                    "ffmpeg", "-y", "-i", raw_mp3,
-                    "-ar", str(sr_target), "-ac", "1", "-c:a", "pcm_s16le",
-                    fitted_wav,
-                ])
-
-            if os.path.exists(fitted_wav):
-                clip, sr = sf.read(fitted_wav, dtype="float32")
-                if clip.ndim > 1:
-                    clip = clip.mean(axis=1)
-                if len(clip) > 0 and sr == sr_target:
-                    rms = float(np.sqrt(np.mean(clip * clip)))
-                    peak = float(np.max(np.abs(clip)))
-                    if rms > 0.004 and peak > 1e-4:
-                        gain = min(0.14 / rms, 0.90 / peak, 2.5)
-                        clip = clip * gain
-                    start_sample = max(0, int(round(start_t * sr_target)))
-                    end_sample = min(total_samples, start_sample + len(clip))
-                    if end_sample > start_sample:
-                        timeline[start_sample:end_sample] += clip[:end_sample - start_sample]
-                        tts_ok_count += 1
-                    else:
-                        tts_fail_count += 1
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for _j, start_sample, clip in ex.map(_fit_one_clip, tasks):
+                if clip is None or len(clip) == 0:
+                    tts_fail_count += 1
+                    continue
+                end_sample = min(total_samples, start_sample + len(clip))
+                if end_sample > start_sample:
+                    timeline[start_sample:end_sample] += clip[:end_sample - start_sample]
+                    tts_ok_count += 1
                 else:
                     tts_fail_count += 1
-            else:
-                tts_fail_count += 1
-        except Exception as e:
-            print(f"[Audio Place Warning] seg {j}: {e}")
-            tts_fail_count += 1
-        finally:
-            for p in (raw_mp3, fitted_wav):
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
 
     np.clip(timeline, -0.98, 0.98, out=timeline)
     sf.write(out_wav, timeline, sr_target, subtype="PCM_16")
     print(f"[TTS Summary] OK: {tts_ok_count}, Failed/Silent: {tts_fail_count}")
+    if num_segs >= 10 and tts_ok_count == 0:
+        raise RuntimeError("Edge-TTS failed for ALL lines (possible IP block or network outage).")
 
 
 def build_fixed_blue_background(width, height, out_png):
@@ -1608,14 +1859,14 @@ def create_card_clip(title_text, sub_text, voice_text, width, height, out_mp4, p
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
             "-shortest", out_mp4,
-        ])
+        ], timeout=120)
     else:
         run_cmd([
             "ffmpeg", "-y", "-loop", "1", "-t", "4.0",
             "-i", card_img, "-f", "lavfi", "-t", "4.0", "-i", "anullsrc=r=44100:cl=stereo",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-shortest", out_mp4,
-        ])
+        ], timeout=120)
     for f in (card_img, voice_mp3):
         if os.path.exists(f):
             os.remove(f)
@@ -1625,15 +1876,14 @@ def get_video_resolution(video_path):
     out = run_cmd([
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", video_path,
-    ]).strip()
+    ], timeout=60).strip()
     w, h = out.split("x")
     return int(w), int(h)
 
 
 def attach_intro_outro(main_mp4, part_num, total_parts, work_dir, out_final_mp4):
     if not USE_INTRO_OUTRO:
-        shutil.copy2(main_mp4, out_final_mp4)
-        return
+        return main_mp4
 
     w, h = get_video_resolution(main_mp4)
     intro_mp4 = os.path.join(work_dir, f"intro_{part_num}.mp4")
@@ -1676,7 +1926,11 @@ def attach_intro_outro(main_mp4, part_num, total_parts, work_dir, out_final_mp4)
         "-map", "[outv]", "-map", "[outa]",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out_final_mp4,
-    ])
+    ], timeout=CMD_TIMEOUT_SEC)
+    for f in (intro_mp4, outro_mp4):
+        if os.path.exists(f):
+            os.remove(f)
+    return out_final_mp4
 
 
 def get_youtube_client():
@@ -1751,16 +2005,27 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     os.makedirs(temp_dir, exist_ok=True)
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     total_dur = get_duration(part_mp4)
-    print(f"=== START PART {part_num}/{total_parts} ({total_dur / 60:.1f} min) ===")
+    video_has_audio = has_audio_stream(part_mp4)
+    print(f"=== START PART {part_num}/{total_parts} ({total_dur / 60:.1f} min, audio={video_has_audio}) ===")
 
+    if not video_has_audio:
+        raise RuntimeError("Input video has no audio track to dub.")
+
+    # Stage 1: Whisper Transcription
+    set_status("whisper", f"part {part_num}")
     t0 = time.time()
     full_orig_wav = os.path.join(part_dir, "orig_full.wav")
-    run_cmd(["ffmpeg", "-y", "-i", part_mp4, "-vn", "-ac", "1", "-ar", "16000", full_orig_wav])
-    raw_segs = transcribe_with_whisper(full_orig_wav)
+    run_cmd(["ffmpeg", "-y", "-i", part_mp4, "-vn", "-ac", "1", "-ar", "16000", full_orig_wav], timeout=300)
+    raw_segs = transcribe_with_whisper(full_orig_wav, total_dur)
     if os.path.exists(full_orig_wav):
         os.remove(full_orig_wav)
-    print(f"[Stage Time] Whisper done in {(time.time() - t0) / 60:.1f} min")
+    raw_path = os.path.join(OUTPUT_DIR, f"raw_segments_{TARGET_LANG}_part_{part_num}.json")
+    with open(raw_path, "w", encoding="utf-8") as f:
+        json.dump(raw_segs, f, ensure_ascii=False, indent=2)
+    print(f"[Stage Time] Whisper done in {(time.time() - t0) / 60:.1f} min (saved {raw_path})")
 
+    # Stage 2: Glossary
+    set_status("glossary", f"part {part_num}")
     t0 = time.time()
     glossary = build_story_glossary(raw_segs)
     glossary_path = os.path.join(OUTPUT_DIR, f"glossary_{TARGET_LANG}_part_{part_num}.json")
@@ -1768,33 +2033,43 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
         json.dump(glossary, f, ensure_ascii=False, indent=2)
     print(f"Saved locked glossary: {glossary_path} ({(time.time() - t0):.1f}s)")
 
+    # Stage 3: Translation
+    set_status("translation", f"part {part_num}")
     t0 = time.time()
-    translated_segs = translate_all_segments(raw_segs, glossary, batch_size=TRANSLATE_BATCH_SIZE)
-    print(f"[Stage Time] Translation done in {(time.time() - t0) / 60:.1f} min")
-
     script_path = os.path.join(OUTPUT_DIR, f"dubbed_script_{TARGET_LANG}_part_{part_num}.json")
+    translated_segs = translate_all_segments(
+        raw_segs, glossary, batch_size=TRANSLATE_BATCH_SIZE, checkpoint_path=script_path
+    )
     with open(script_path, "w", encoding="utf-8") as f:
         json.dump(translated_segs, f, ensure_ascii=False, indent=2)
-    print(f"Saved dubbed script checkpoint: {script_path}")
+    print(f"[Stage Time] Translation done in {(time.time() - t0) / 60:.1f} min (saved {script_path})")
 
     sample_script = " ".join([s["text"] for s in translated_segs[:80] if s.get("text")])
     chapters_text = build_chapters(translated_segs, total_dur)
 
+    # Stage 4: Edge-TTS & Sample-Accurate Timeline
+    set_status("tts", f"part {part_num}")
     t0 = time.time()
     merged_audio = os.path.join(part_dir, "merged_dub.wav")
     build_synced_audio_track(translated_segs, total_dur, merged_audio, temp_dir)
+    shutil.rmtree(temp_dir, ignore_errors=True)
     print(f"[Stage Time] Edge-TTS & timeline done in {(time.time() - t0) / 60:.1f} min")
 
+    # Stage 5: Optional Demucs BGM Separation
     bg_source = part_mp4
     if KEEP_ORIG_AUDIO and BG_VOLUME > 0 and USE_SEPARATOR:
         try:
             t0 = time.time()
             bg_source = separate_instrumental_audio(part_mp4, part_dir)
             print(f"Using separated instrumental audio: {bg_source} ({(time.time() - t0) / 60:.1f} min)")
+        except TimeoutError:
+            raise
         except Exception as e:
             print(f"[Separator Warning] Falling back to original audio: {e}")
             bg_source = part_mp4
 
+    # Stage 6: Audio Mix & Fast Video Mux (-c:v copy)
+    set_status("muxing", f"part {part_num}")
     main_dub_mp4 = os.path.join(part_dir, f"main_part_{part_num}.mp4")
     if KEEP_ORIG_AUDIO and BG_VOLUME > 0:
         if bg_source != part_mp4:
@@ -1804,18 +2079,19 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
             inputs = ["-i", part_mp4, "-i", merged_audio]
             bg_in, dub_in = "0:a", "1:a"
 
+        pad_trim = f"aresample=44100,aformat=channel_layouts=stereo,apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS"
         if USE_AUTO_DUCKING:
             print("Mixing audio with Auto Ducking (sidechaincompress + limiter)...")
             filter_complex = (
-                f"[{bg_in}]aresample=44100,aformat=channel_layouts=stereo,volume={BG_VOLUME}[bg];"
-                f"[{dub_in}]aresample=44100,aformat=channel_layouts=stereo,volume={DUB_VOLUME},asplit=2[dub_sc][dub_mix];"
+                f"[{bg_in}]{pad_trim},volume={BG_VOLUME}[bg];"
+                f"[{dub_in}]{pad_trim},volume={DUB_VOLUME},asplit=2[dub_sc][dub_mix];"
                 f"[bg][dub_sc]sidechaincompress=threshold=0.025:ratio=10:attack=15:release=280[bg_duck];"
                 f"[bg_duck][dub_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[outa]"
             )
         else:
             filter_complex = (
-                f"[{bg_in}]aresample=44100,aformat=channel_layouts=stereo,volume={BG_VOLUME}[bg];"
-                f"[{dub_in}]aresample=44100,aformat=channel_layouts=stereo,volume={DUB_VOLUME}[dub];"
+                f"[{bg_in}]{pad_trim},volume={BG_VOLUME}[bg];"
+                f"[{dub_in}]{pad_trim},volume={DUB_VOLUME}[dub];"
                 f"[bg][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[outa]"
             )
         run_cmd([
@@ -1830,7 +2106,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
             "-movflags", "+faststart",
             "-t", f"{total_dur:.3f}",
             main_dub_mp4,
-        ])
+        ], timeout=600)
     else:
         run_cmd([
             "ffmpeg", "-y",
@@ -1844,32 +2120,49 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
             "-movflags", "+faststart",
             "-t", f"{total_dur:.3f}",
             main_dub_mp4,
-        ])
+        ], timeout=600)
 
-    final_mp4 = os.path.join(part_dir, f"final_part_{part_num}.mp4")
-    attach_intro_outro(main_dub_mp4, part_num, total_parts, part_dir, final_mp4)
+    # Free intermediate audio immediately
+    if os.path.exists(merged_audio):
+        os.remove(merged_audio)
+    if bg_source != part_mp4 and os.path.exists(bg_source):
+        os.remove(bg_source)
+
+    # Stage 7: Optional Intro/Outro + Metadata + Thumbnail
+    set_status("finalize", f"part {part_num}")
+    final_candidate = os.path.join(part_dir, f"final_part_{part_num}.mp4")
+    final_mp4 = attach_intro_outro(main_dub_mp4, part_num, total_parts, part_dir, final_candidate)
+    if final_mp4 != main_dub_mp4 and os.path.exists(main_dub_mp4):
+        os.remove(main_dub_mp4)
 
     meta = generate_metadata_with_gemini(part_num, total_parts, sample_script, chapters_text)
-    thumb_jpg = os.path.join(part_dir, f"thumb_{part_num}.jpg")
-    make_thumbnail(main_dub_mp4, meta.get("hook", "FULL STORY"), meta.get("thumb_prompt", ""), thumb_jpg)
-
     saved_mp4 = os.path.join(OUTPUT_DIR, f"dubbed_{TARGET_LANG}_part_{part_num}.mp4")
     saved_jpg = os.path.join(OUTPUT_DIR, f"thumb_{TARGET_LANG}_part_{part_num}.jpg")
     saved_meta = os.path.join(OUTPUT_DIR, f"metadata_{TARGET_LANG}_part_{part_num}.json")
-    shutil.copy2(final_mp4, saved_mp4)
-    if os.path.exists(thumb_jpg):
-        shutil.copy2(thumb_jpg, saved_jpg)
+
+    shutil.move(final_mp4, saved_mp4)
+    make_thumbnail(saved_mp4, meta.get("hook", "FULL STORY"), meta.get("thumb_prompt", ""), saved_jpg)
     with open(saved_meta, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
     print(f"Saved dubbed output for GitHub Artifacts: {saved_mp4}")
 
-    upload_to_youtube(youtube, final_mp4, thumb_jpg, meta)
+    # Stage 8: Optional YouTube Upload
+    set_status("upload", f"part {part_num}")
+    upload_to_youtube(youtube, saved_mp4, saved_jpg, meta)
     print(f"=== FINISHED PART {part_num} IN {(time.time() - t_start) / 60:.1f} MIN ===")
 
 
 def main():
-    stage = "init"
+    signal.signal(signal.SIGTERM, _handle_termination_signal)
+    signal.signal(signal.SIGINT, _handle_termination_signal)
+
     try:
+        set_status("init", "")
+        print(
+            f"[Config] PART_MIN={PART_MINUTES}, WHISPER={WHISPER_MODEL_SIZE} "
+            f"(beam={WHISPER_BEAM_SIZE}, word_ts={WORD_TIMESTAMPS}), "
+            f"SEP={USE_SEPARATOR}, MAX_RUNTIME_MIN={MAX_RUNTIME_MIN}"
+        )
         print(
             f"[Keys Loaded] GEMINI={bool(GEMINI_API_KEY)}, GROQ={bool(GROQ_API_KEY)}, "
             f"OPENROUTER={bool(OPENROUTER_API_KEY)}, CLOUDFLARE={bool(CF_ACCOUNT_ID and CF_API_TOKEN)}, "
@@ -1882,39 +2175,48 @@ def main():
         os.makedirs(WORK_DIR, exist_ok=True)
         os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-        stage = "download"
+        set_status("download", "")
         raw_video = os.path.join(WORK_DIR, "input_video.mp4")
         download_video(INPUT_URL, raw_video)
 
-        stage = "parts_setup"
+        set_status("parts_setup", "")
         total_dur = get_duration(raw_video)
         num_parts = max(1, math.ceil(total_dur / PART_SEC))
+        print(f"Total video: {total_dur / 60:.1f} min -> {num_parts} part(s) of {PART_MINUTES} min")
         if START_PART > num_parts:
             raise RuntimeError(f"START_PART={START_PART} exceeds total parts ({num_parts}).")
 
         end_part = min(num_parts, START_PART + MAX_PARTS_PER_RUN - 1)
-        stage = "youtube_auth"
+        set_status("youtube_auth", "")
         youtube = get_youtube_client() if UPLOAD_TO_YOUTUBE else None
 
         for p in range(START_PART - 1, end_part):
-            stage = f"part_{p + 1}"
+            set_status(f"part_{p + 1}", "slicing")
             part_mp4 = os.path.join(WORK_DIR, f"src_part_{p + 1}.mp4")
-            start_s = p * PART_SEC
-            dur_s = min(PART_SEC, total_dur - start_s)
-            run_cmd([
-                "ffmpeg", "-y",
-                "-ss", str(start_s),
-                "-t", str(dur_s),
-                "-i", raw_video,
-                "-c", "copy",
-                "-avoid_negative_ts", "make_zero",
-                part_mp4,
-            ])
+            if num_parts == 1 and end_part == 1:
+                shutil.move(raw_video, part_mp4)
+            else:
+                start_s = p * PART_SEC
+                dur_s = min(PART_SEC, total_dur - start_s)
+                run_cmd([
+                    "ffmpeg", "-y",
+                    "-ss", str(start_s),
+                    "-t", str(dur_s),
+                    "-i", raw_video,
+                    "-c", "copy",
+                    "-avoid_negative_ts", "make_zero",
+                    part_mp4,
+                ], timeout=300)
+                if p + 1 == end_part and os.path.exists(raw_video):
+                    os.remove(raw_video)
+
             process_one_part(part_mp4, p + 1, num_parts, youtube)
             if os.path.exists(part_mp4):
                 os.remove(part_mp4)
+    except SystemExit:
+        raise
     except Exception as e:
-        save_failure_diagnostics(stage, e)
+        save_failure_diagnostics(RUN_STATUS.get("stage", "unknown"), e)
         raise
 
 
