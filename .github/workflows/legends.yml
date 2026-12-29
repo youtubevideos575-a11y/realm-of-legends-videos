@@ -28,16 +28,26 @@ on:
           - auto
           - en
       whisper_model:
-        description: "Whisper model (small = balanced, medium = sharpest, base = fast)"
+        description: "Whisper model (base = sabse fast, small = balanced, medium = slow/sharp)"
         required: false
         default: "small"
         type: choice
         options:
           - small
-          - medium
           - base
+          - medium
+      part_minutes:
+        description: "Har part kitne minute ka ho (30 = fast & safe, 60 = 1 hour)"
+        required: false
+        default: "60"
+        type: choice
+        options:
+          - "60"
+          - "45"
+          - "30"
+          - "20"
       use_separator:
-        description: "Demucs se original voice hatani hai? (0 = fast, 1 = clean BGM only)"
+        description: "Demucs se original voice hatani hai? (0 = fast recommended, 1 = clean BGM, slow on CPU)"
         required: false
         default: "0"
         type: choice
@@ -77,15 +87,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1 fonts-dejavu-core
 
-      - name: Install Python dependencies
+      - name: Install Python dependencies (Fast - no CUDA bloat)
         run: |
           python -m pip install --upgrade pip
-          pip install --no-cache-dir edge-tts gdown requests pillow google-auth google-auth-oauthlib google-api-python-client faster-whisper deep-translator demucs soundfile numpy
+          pip install --no-cache-dir edge-tts gdown requests pillow google-auth google-auth-oauthlib google-api-python-client faster-whisper soundfile numpy
+
+      - name: Install Demucs CPU-only (only when use_separator=1)
+        if: github.event.inputs.use_separator == '1'
+        run: |
+          pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir demucs
 
       - name: Verify script & imports
         run: |
           python -m py_compile story_test_bot.py
-          python -c "import deep_translator, edge_tts, faster_whisper, demucs, soundfile, numpy; print('DEPS_OK')"
+          python -c "import edge_tts, faster_whisper, soundfile, numpy, requests; print('DEPS_OK')"
+          if [ "${{ github.event.inputs.use_separator }}" = "1" ]; then
+            python -c "import demucs; print('DEMUCS_OK')"
+          fi
 
       - name: Run Dubbing & Upload Bot
         env:
@@ -101,6 +120,7 @@ jobs:
           LANGUAGE: ${{ github.event.inputs.language }}
           SRC_LANG: ${{ github.event.inputs.src_lang }}
           START_PART: ${{ github.event.inputs.start_part }}
+          PART_MINUTES: ${{ github.event.inputs.part_minutes }}
           KEEP_ORIG_AUDIO: "1"
           USE_SEPARATOR: ${{ github.event.inputs.use_separator }}
           USE_INTRO_OUTRO: "0"
@@ -110,6 +130,12 @@ jobs:
           DUB_VOLUME: "1.65"
           MAX_ATEMPO: "1.85"
           TTS_CONCURRENCY: "4"
+          TTS_TIMEOUT_SEC: "20"
+          TTS_RETRIES: "2"
+          CMD_TIMEOUT_SEC: "1800"
+          WHISPER_BEAM_SIZE: "1"
+          WORD_TIMESTAMPS: "0"
+          MAX_RUNTIME_MIN: "320"
           SKIP_UNTRANSLATED_TTS: "0"
           TRANSLATE_BATCH_SIZE: "30"
           TRANSLATE_LINE_RETRIES: "1"
