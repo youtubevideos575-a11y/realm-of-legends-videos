@@ -19,7 +19,7 @@ on:
           - en
           - hi
       src_lang:
-        description: "Original video language (zh = Chinese drama/donghua, auto = detect)"
+        description: "Original video language (zh = Chinese, auto = detect)"
         required: false
         default: "zh"
         type: choice
@@ -28,14 +28,14 @@ on:
           - auto
           - en
       whisper_model:
-        description: "Whisper model (small = best balance, base = fast, medium = sharpest)"
+        description: "Whisper model (small = balanced, medium = sharpest for action/crying, base = fast)"
         required: false
         default: "small"
         type: choice
         options:
           - small
-          - base
           - medium
+          - base
       use_separator:
         description: "Demucs se original voice hatani hai? (0 = fast, 1 = clean BGM only)"
         required: false
@@ -44,14 +44,6 @@ on:
         options:
           - "0"
           - "1"
-      use_intro_outro:
-        description: "Intro/Outro card lagana hai? (1 = haan, 0 = nahi)"
-        required: false
-        default: "1"
-        type: choice
-        options:
-          - "1"
-          - "0"
       start_part:
         description: "Kaun sa part chalana hai (1, 2, 3...)"
         required: false
@@ -111,12 +103,12 @@ jobs:
           START_PART: ${{ github.event.inputs.start_part }}
           KEEP_ORIG_AUDIO: "1"
           USE_SEPARATOR: ${{ github.event.inputs.use_separator }}
-          USE_INTRO_OUTRO: ${{ github.event.inputs.use_intro_outro }}
+          USE_INTRO_OUTRO: "0"
           USE_AUTO_DUCKING: "1"
           DEMUCS_MODEL: "htdemucs"
           BG_VOLUME: "0.22"
-          DUB_VOLUME: "1.6"
-          MAX_ATEMPO: "1.75"
+          DUB_VOLUME: "1.65"
+          MAX_ATEMPO: "1.85"
           TTS_CONCURRENCY: "2"
           SKIP_UNTRANSLATED_TTS: "0"
           TRANSLATE_LINE_RETRIES: "2"
