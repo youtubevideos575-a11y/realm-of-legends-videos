@@ -47,7 +47,7 @@ MAX_PARTS_PER_RUN = 1  # Har run mein 1 part (safe finish)
 PART_MINUTES = max(10, min(120, int(os.environ.get("PART_MINUTES", "30").strip() or "30")))
 PART_SEC = PART_MINUTES * 60
 
-MAX_ATEMPO = float(os.environ.get("MAX_ATEMPO", "1.85"))
+MAX_ATEMPO = float(os.environ.get("MAX_ATEMPO", "1.45"))
 TTS_CONCURRENCY = max(1, min(6, int(os.environ.get("TTS_CONCURRENCY", "4"))))
 TTS_TIMEOUT_SEC = max(10, min(60, int(os.environ.get("TTS_TIMEOUT_SEC", "20"))))
 TTS_RETRIES = max(1, min(3, int(os.environ.get("TTS_RETRIES", "2"))))
@@ -56,8 +56,11 @@ MAX_RUNTIME_MIN = max(30, int(os.environ.get("MAX_RUNTIME_MIN", "325")))
 DEADLINE_TS = RUN_START_TS + MAX_RUNTIME_MIN * 60
 
 USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "1").strip() == "1"
-# STRICT RULE: Raw Chinese audio is NEVER mixed back in; background exists ONLY when Demucs removes vocals!
+# STRICT RULE: Raw Chinese spoken dialogue is NEVER mixed back in; background exists ONLY when Demucs removes vocals!
+# Original singing/music spans are restored smoothly ONLY when KEEP_ORIGINAL_SINGING="1" and Demucs succeeded.
 KEEP_ORIG_AUDIO = USE_SEPARATOR
+KEEP_ORIGINAL_SINGING = os.environ.get("KEEP_ORIGINAL_SINGING", "1").strip() == "1"
+USE_PITCH_GUARD = os.environ.get("USE_PITCH_GUARD", "1").strip() == "1"
 USE_INTRO_OUTRO = os.environ.get("USE_INTRO_OUTRO", "0").strip() == "1"
 USE_AUTO_DUCKING = os.environ.get("USE_AUTO_DUCKING", "1").strip() == "1"
 DEMUCS_MODEL = os.environ.get("DEMUCS_MODEL", "htdemucs").strip()
@@ -71,7 +74,7 @@ WORK_DIR = "work_dub"
 OUTPUT_DIR = os.path.join(WORK_DIR, "output")
 
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "small").strip()
-WHISPER_BEAM_SIZE = max(1, min(5, int(os.environ.get("WHISPER_BEAM_SIZE", "1"))))
+WHISPER_BEAM_SIZE = max(1, min(5, int(os.environ.get("WHISPER_BEAM_SIZE", "5"))))
 # Default 1: word_timestamps=True locks dialogue to exact mouth movement / scene!
 WORD_TIMESTAMPS = os.environ.get("WORD_TIMESTAMPS", "1").strip() == "1"
 WHISPER_MODEL = None
@@ -83,13 +86,45 @@ VOICE_MAP = {
 }
 VOICE = VOICE_MAP.get(TARGET_LANG, "en-US-ChristopherNeural")
 
+# Multi-voice role casting (female/male/elder/young/narrator)
+VOICE_CAST = {
+    "en": {
+        "male_lead":    os.environ.get("VOICE_EN_MALE_LEAD", "en-US-AndrewNeural"),
+        "male_other":   os.environ.get("VOICE_EN_MALE_OTHER", "en-US-BrianNeural"),
+        "male_elder":   os.environ.get("VOICE_EN_MALE_ELDER", "en-US-ChristopherNeural"),
+        "female_lead":  os.environ.get("VOICE_EN_FEMALE_LEAD", "en-US-AvaNeural"),
+        "female_other": os.environ.get("VOICE_EN_FEMALE_OTHER", "en-US-AriaNeural"),
+        "female_young": os.environ.get("VOICE_EN_FEMALE_YOUNG", "en-US-EmmaNeural"),
+        "narrator":     os.environ.get("VOICE_EN_NARRATOR", "en-US-GuyNeural"),
+    },
+    "hi": {
+        "male_lead":    os.environ.get("VOICE_HI_MALE_LEAD", "hi-IN-MadhurNeural"),
+        "male_other":   os.environ.get("VOICE_HI_MALE_OTHER", "hi-IN-MadhurNeural"),
+        "male_elder":   os.environ.get("VOICE_HI_MALE_ELDER", "hi-IN-MadhurNeural"),
+        "female_lead":  os.environ.get("VOICE_HI_FEMALE_LEAD", "hi-IN-SwaraNeural"),
+        "female_other": os.environ.get("VOICE_HI_FEMALE_OTHER", "hi-IN-SwaraNeural"),
+        "female_young": os.environ.get("VOICE_HI_FEMALE_YOUNG", "hi-IN-SwaraNeural"),
+        "narrator":     os.environ.get("VOICE_HI_NARRATOR", "hi-IN-MadhurNeural"),
+    },
+}
+ROLE_PROSODY = {
+    "male_lead":    ("+0%", "+0Hz"),
+    "male_other":   ("+2%", "-4Hz"),
+    "male_elder":   ("-4%", "-14Hz"),
+    "female_lead":  ("+0%", "+0Hz"),
+    "female_other": ("+2%", "+5Hz"),
+    "female_young": ("+3%", "+14Hz"),
+    "narrator":     ("+0%", "-2Hz"),
+}
+VALID_ROLES = set(VOICE_CAST["en"].keys())
+
 _env_gemini_models = os.environ.get("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite").strip()
 GEMINI_MODELS = [m.strip() for m in _env_gemini_models.split(",") if m.strip()]
 
 # Fast Batch & Circuit-Breaker Config (prevents 429 & hang loops)
 TRANSLATE_BATCH_SIZE = max(10, min(40, int(os.environ.get("TRANSLATE_BATCH_SIZE", "30"))))
 TRANSLATE_LINE_RETRIES = max(1, min(2, int(os.environ.get("TRANSLATE_LINE_RETRIES", "1"))))
-MAX_SINGLE_AI_PER_BATCH = 3
+MAX_SINGLE_AI_PER_BATCH = 6
 AI_TIMEOUT_SEC = 35
 FALLBACK_TIMEOUT_SEC = 12
 
@@ -102,6 +137,7 @@ PROVIDER_STATE = {
     "mymemory": {"cooldown_until": 0.0, "consec_429": 0, "consec_err": 0, "circuit_open": False, "last_error": ""},
 }
 TRANSLATION_CACHE = {}
+QA_STATS = {"number_mismatches": 0, "singing_spans": 0, "role_pitch_overrides": 0}
 
 RUN_STATUS = {"stage": "init", "detail": ""}
 
@@ -127,14 +163,106 @@ FIXED_OUTRO_VOICE_HI = (
     "देखने के लिए शुक्रिया। लाइक और सब्सक्राइब करें और कमेंट में अपने सुझाव लिखें।"
 )
 
-CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 PURE_NUM_RE = re.compile(r"^[\d\s.,!?:;\-]+$")
 SPEAKABLE_RE = re.compile(r"[a-zA-Z0-9\u0900-\u097F]")
 GLOSSARY_KEYWORDS = (
     "长老", "宗", "门", "派", "家", "师", "叔", "哥", "姐", "弟", "妹",
     "小", "老", "坊", "殿", "房", "院", "丹", "草", "佩", "气", "管事",
     "化名", "毒", "机油", "煤气", "减压",
+    "公主", "皇上", "皇后", "太后", "母后", "父王", "王爷", "本王",
+    "公子", "少爷", "小姐", "丫鬟", "陛下", "娘娘", "万", "亿", "两",
 )
+
+# Chinese large-number consistency validator (catches 十万=100,000 becoming 10,000, 一万五千=15,000, etc.)
+_CN_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNIT = {"十": 10, "百": 100, "千": 1000}
+CN_LARGE_NUM_RE = re.compile(r"([零〇一二两三四五六七八九十百千万亿\d\.]+[万亿][零〇一二两三四五六七八九十百千万亿\d\.]*)")
+_EN_SCALE = {"k": 1_000, "thousand": 1_000, "m": 1_000_000, "million": 1_000_000, "b": 1_000_000_000, "billion": 1_000_000_000}
+_EN_WORD_NUM = {
+    "a": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
+    "eighty": 80, "ninety": 90,
+}
+
+
+def parse_cn_number(s):
+    s = (s or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return float(s)
+    m_dec = re.fullmatch(r"(\d+(?:\.\d+)?)(万|亿)", s)
+    if m_dec:
+        return float(m_dec.group(1)) * (10_000.0 if m_dec.group(2) == "万" else 100_000_000.0)
+    total = section = num = 0
+    seen = False
+    for ch in s:
+        if ch in _CN_DIGIT:
+            num = _CN_DIGIT[ch]
+            seen = True
+        elif ch in _CN_UNIT:
+            u = _CN_UNIT[ch]
+            if num == 0 and (not seen or ch == "十"):
+                num = 1
+            section += num * u
+            num = 0
+            seen = True
+        elif ch == "万":
+            section = (section + num) if (section or num) else 1
+            total += section * 10_000
+            section = num = 0
+            seen = True
+        elif ch == "亿":
+            section = (section + num) if (section or num) else 1
+            total += section * 100_000_000
+            section = num = 0
+            seen = True
+        else:
+            return None
+    return float(total + section + num) if seen else None
+
+
+def extract_large_en_numbers(text):
+    vals = []
+    t = (text or "").lower().replace(",", "")
+    for m in re.finditer(r"\b(\d+(?:\.\d+)?)\s*(k|m|b|billion|million|thousand)?\b", t):
+        v = float(m.group(1))
+        mult = _EN_SCALE.get(m.group(2) or "", 1)
+        if v * mult >= 1000:
+            vals.append(v * mult)
+    for m in re.finditer(
+        r"\b(?:(a|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|"
+        r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\s+)?(hundred\s+)?"
+        r"(thousand|million|billion)\b",
+        t,
+    ):
+        w_num, has_hundred, scale_w = m.group(1), m.group(2), m.group(3)
+        if not w_num and not has_hundred:
+            continue
+        base = _EN_WORD_NUM[w_num] if w_num else 1
+        if has_hundred:
+            base *= 100
+        vals.append(float(base * _EN_SCALE[scale_w]))
+    return vals
+
+
+def check_number_consistency(src_zh, trans_text):
+    if TARGET_LANG != "en":
+        return ""
+    for m in CN_LARGE_NUM_RE.finditer(src_zh or ""):
+        raw = m.group(1).rstrip(".")
+        if raw.endswith("两"):
+            raw = raw[:-1]
+        expected = parse_cn_number(raw)
+        if expected and expected >= 10_000:
+            found = extract_large_en_numbers(trans_text)
+            if not found:
+                return f"Missing {raw} ({expected:,.0f})"
+            if not any(abs(x - expected) / max(expected, 1.0) < 0.05 for x in found):
+                return f"Mismatch {raw} (expected {expected:,.0f}, got {found})"
+    return ""
 
 
 def set_status(stage, detail=""):
@@ -156,7 +284,7 @@ def has_cjk(text):
 
 
 def _norm_text(s):
-    return re.sub(r"[^a-z0-9\u0900-\u097f\u4e00-\u9fff]+", "", (s or "").lower()).strip()
+    return re.sub(r"[^a-z0-9\u0900-\u097f\u3400-\u4dbf\u4e00-\u9fff]+", "", (s or "").lower()).strip()
 
 
 def max_words_for_dur(dur):
@@ -254,12 +382,16 @@ def save_failure_diagnostics(stage, exc, detail=""):
         "target_lang": TARGET_LANG,
         "src_lang": SRC_LANG,
         "whisper_model": WHISPER_MODEL_SIZE,
+        "whisper_beam_size": WHISPER_BEAM_SIZE,
         "word_timestamps": WORD_TIMESTAMPS,
         "part_minutes": PART_MINUTES,
         "start_part": START_PART,
         "use_separator": USE_SEPARATOR,
         "keep_orig_audio": KEEP_ORIG_AUDIO,
+        "keep_original_singing": KEEP_ORIGINAL_SINGING,
+        "use_pitch_guard": USE_PITCH_GUARD,
         "skip_untranslated_tts": SKIP_UNTRANSLATED_TTS,
+        "qa_stats": QA_STATS,
         "provider_state": PROVIDER_STATE,
         "error": str(exc),
         "traceback_tail": tb[-3500:],
@@ -274,8 +406,10 @@ def save_failure_diagnostics(stage, exc, detail=""):
         f.write(f"Part: {START_PART} ({PART_MINUTES} min) | Src: {SRC_LANG} -> Target: {TARGET_LANG}\n")
         f.write(
             f"Whisper: {WHISPER_MODEL_SIZE} (beam={WHISPER_BEAM_SIZE}, word_ts={WORD_TIMESTAMPS}) | "
-            f"Separator: {USE_SEPARATOR} | SkipUntranslated: {SKIP_UNTRANSLATED_TTS}\n"
+            f"Separator: {USE_SEPARATOR} | PitchGuard: {USE_PITCH_GUARD} | "
+            f"KeepSinging: {KEEP_ORIGINAL_SINGING} | SkipUntranslated: {SKIP_UNTRANSLATED_TTS}\n"
         )
+        f.write(f"QA Stats: {json.dumps(QA_STATS, ensure_ascii=False)}\n")
         f.write(f"Provider State: {json.dumps(PROVIDER_STATE, ensure_ascii=False)}\n")
         f.write(f"Error: {exc}\n\n")
         f.write(tb[-2500:])
@@ -385,7 +519,9 @@ def build_sync_audio_filter(av_offset, target_dur, sr=44100, channels=2):
 def separate_audio_with_demucs(part_mp4, part_dir, av_offset=0.0, target_dur=0.0):
     """Split audio into clean BGM/Fighting (no_vocals) + pure Chinese speech (vocals).
 
-    Returns (bg_instrumental_wav, vocals_16k_wav).
+    Returns (bg_instrumental_wav, vocals_16k_wav, vocals_44k_wav).
+    vocals_44k_wav is kept only when KEEP_ORIGINAL_SINGING=1 so singing spans
+    can be smoothly restored without leaking spoken Chinese dialogue.
     Uses direct Python Demucs API (loads model ONCE, bypasses torchaudio codec issues)
     with CLI fallback.
     """
@@ -527,9 +663,194 @@ def separate_audio_with_demucs(part_mp4, part_dir, av_offset=0.0, target_dur=0.0
         "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
         voc_16k_wav,
     ], timeout=180)
-    if os.path.exists(voc_44k_wav):
+    if not KEEP_ORIGINAL_SINGING and os.path.exists(voc_44k_wav):
         os.remove(voc_44k_wav)
-    return clean_bg_wav, voc_16k_wav
+        voc_44k_wav = ""
+    return clean_bg_wav, voc_16k_wav, voc_44k_wav
+
+
+# ================= PITCH GUARD & SINGING DETECTION =================
+def estimate_pitch_hz(audio_16k, sr, start_s, end_s):
+    i0 = max(0, int(start_s * sr))
+    i1 = min(len(audio_16k), int(end_s * sr))
+    if i1 - i0 < int(sr * 0.2):
+        return None
+    seg = audio_16k[i0:i1]
+    win_len = int(0.04 * sr)
+    hop = int(0.02 * sr)
+    min_lag = max(1, int(sr / 360.0))
+    max_lag = int(sr / 75.0)
+    f0s = []
+    for p in range(0, len(seg) - win_len, hop):
+        frame = seg[p:p + win_len]
+        if float(np.sqrt(np.mean(frame * frame))) < 0.015:
+            continue
+        frame = frame - np.mean(frame)
+        corr = np.correlate(frame, frame, mode="full")[win_len - 1:]
+        if corr[0] <= 1e-8 or max_lag >= len(corr):
+            continue
+        peak_idx = int(np.argmax(corr[min_lag:max_lag])) + min_lag
+        if corr[peak_idx] / corr[0] > 0.45:
+            f0s.append(sr / float(peak_idx))
+    return float(np.median(f0s)) if len(f0s) >= 3 else None
+
+
+def attach_pitch_hints(segments, vocals_16k_wav):
+    if not USE_PITCH_GUARD or not segments or not vocals_16k_wav or not os.path.exists(vocals_16k_wav):
+        return segments
+    try:
+        audio, sr = sf.read(vocals_16k_wav, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        tagged = 0
+        for s in segments:
+            f0 = estimate_pitch_hz(audio, sr, float(s["start"]), float(s["end"]))
+            s["f0"] = round(f0, 1) if f0 is not None else None
+            if f0 is None:
+                s["pitch_hint"] = "unknown"
+            elif f0 >= 190.0:
+                s["pitch_hint"] = f"likely_female ({f0:.0f}Hz)"
+                tagged += 1
+            elif f0 <= 150.0:
+                s["pitch_hint"] = f"likely_male ({f0:.0f}Hz)"
+                tagged += 1
+            else:
+                s["pitch_hint"] = f"ambiguous ({f0:.0f}Hz)"
+        print(f"[Pitch Guard] Estimated F0 hints for {tagged}/{len(segments)} clear-pitch lines.")
+    except Exception as e:
+        print(f"[Pitch Guard Warning] Skipped ({e})")
+    return segments
+
+
+def reconcile_role_with_pitch(role, f0):
+    role_clean = str(role or "").strip()
+    has_ai_role = role_clean in VALID_ROLES
+    if not has_ai_role:
+        if USE_PITCH_GUARD and f0 is not None and f0 >= 185.0:
+            role_clean = "female_lead"
+        else:
+            role_clean = "male_lead"
+    if not USE_PITCH_GUARD or f0 is None:
+        return role_clean
+    if role_clean.startswith("male") and f0 >= 220.0:
+        QA_STATS["role_pitch_overrides"] += 1
+        return "female_other" if role_clean == "male_other" else "female_lead"
+    if role_clean.startswith("female") and 75.0 <= f0 <= 140.0:
+        QA_STATS["role_pitch_overrides"] += 1
+        return "male_other" if role_clean == "female_other" else "male_lead"
+    return role_clean
+
+
+def detect_untranscribed_singing_gaps(vocals_16k_wav, segments, total_dur, min_gap_sec=7.0):
+    if not KEEP_ORIGINAL_SINGING or not vocals_16k_wav or not os.path.exists(vocals_16k_wav):
+        return []
+    try:
+        audio, sr = sf.read(vocals_16k_wav, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        gaps = []
+        cur = 0.0
+        for s in sorted(segments, key=lambda x: x["start"]):
+            if float(s["start"]) - cur >= min_gap_sec:
+                gaps.append((cur, float(s["start"])))
+            cur = max(cur, float(s["end"]))
+        if total_dur - cur >= min_gap_sec:
+            gaps.append((cur, total_dur))
+
+        spans = []
+        for g0, g1 in gaps:
+            a, b = int(g0 * sr), min(len(audio), int(g1 * sr))
+            if b - a < sr:
+                continue
+            chunk = audio[a:b]
+            step = max(1, sr // 2)
+            n_f = len(chunk) // step
+            if n_f < 8:
+                continue
+            rms = np.array([float(np.sqrt(np.mean(chunk[i * step:(i + 1) * step] ** 2))) for i in range(n_f)])
+            active_ratio = float(np.mean(rms > 0.028))
+            if active_ratio >= 0.50:
+                spans.append((round(g0, 2), round(g1, 2)))
+                print(f"[Singing Guard] Detected singing/vocal gap {g0:.1f}s -> {g1:.1f}s (active={active_ratio:.0%}) — keeping original song!")
+        return spans
+    except Exception as e:
+        print(f"[Singing Guard Warning] Skipped ({e})")
+        return []
+
+
+def merge_time_spans(spans, merge_gap=0.5):
+    valid = sorted([(max(0.0, float(a)), float(b)) for a, b in (spans or []) if float(b) > float(a) + 0.1])
+    if not valid:
+        return []
+    merged = [valid[0]]
+    for a, b in valid[1:]:
+        pa, pb = merged[-1]
+        if a <= pb + merge_gap:
+            merged[-1] = (pa, max(pb, b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def blend_singing_spans_into_mix(mixed_wav, bg_wav, voc_44k_wav, singing_spans, fade_sec=0.40):
+    """Stream-blend original song audio (bg + voc_44k) smoothly over singing spans ONLY."""
+    spans = merge_time_spans(singing_spans)
+    if not spans or not os.path.exists(mixed_wav) or not os.path.exists(bg_wav) or not os.path.exists(voc_44k_wav):
+        return False
+
+    tmp_out = mixed_wav + ".sing.wav"
+    chunk_frames = 44100 * 10  # 10s chunks -> tiny RAM footprint!
+    with (
+        sf.SoundFile(mixed_wav, "r") as f_mix,
+        sf.SoundFile(bg_wav, "r") as f_bg,
+        sf.SoundFile(voc_44k_wav, "r") as f_voc,
+        sf.SoundFile(tmp_out, "w", samplerate=f_mix.samplerate, channels=2, subtype="PCM_16") as f_out,
+    ):
+        sr = f_mix.samplerate
+        pos = 0
+        while True:
+            mix_blk = f_mix.read(chunk_frames, dtype="float32", always_2d=True)
+            if len(mix_blk) == 0:
+                break
+            n = len(mix_blk)
+            t0 = pos / float(sr)
+            t1 = (pos + n) / float(sr)
+
+            bg_blk = f_bg.read(n, dtype="float32", always_2d=True)
+            voc_blk = f_voc.read(n, dtype="float32", always_2d=True)
+
+            active = [(sa, sb) for sa, sb in spans if (sa - fade_sec) < t1 and (sb + fade_sec) > t0]
+            if not active:
+                f_out.write(mix_blk[:, :2])
+                pos += n
+                continue
+
+            if len(bg_blk) < n:
+                bg_blk = np.pad(bg_blk, ((0, n - len(bg_blk)), (0, 0)))
+            if len(voc_blk) < n:
+                voc_blk = np.pad(voc_blk, ((0, n - len(voc_blk)), (0, 0)))
+            if bg_blk.shape[1] == 1:
+                bg_blk = np.repeat(bg_blk, 2, axis=1)
+            voc_st = np.repeat(voc_blk[:, :1], 2, axis=1)
+            orig_song = np.clip(bg_blk[:, :2] + voc_st, -0.98, 0.98)
+
+            times = (pos + np.arange(n, dtype=np.float32)) / float(sr)
+            alpha = np.zeros(n, dtype=np.float32)
+            for sa, sb in active:
+                ramp_in = np.clip((times - (sa - fade_sec)) / max(fade_sec, 0.05), 0.0, 1.0)
+                ramp_out = np.clip(((sb + fade_sec) - times) / max(fade_sec, 0.05), 0.0, 1.0)
+                w = np.minimum(ramp_in, ramp_out)
+                w = 0.5 - 0.5 * np.cos(np.pi * w)
+                alpha = np.maximum(alpha, w.astype(np.float32))
+
+            a2 = alpha[:, None]
+            out_blk = mix_blk[:, :2] * (1.0 - a2) + orig_song * a2
+            f_out.write(np.clip(out_blk, -0.98, 0.98))
+            pos += n
+
+    shutil.move(tmp_out, mixed_wav)
+    print(f"[Singing Guard] Smoothly restored original stereo audio over {len(spans)} singing span(s).")
+    return True
 
 
 def get_whisper_model():
@@ -652,6 +973,9 @@ def _parse_json_obj(raw_text):
 
 
 def _parse_json_id_map(raw_text):
+    """Returns {int_id: {"text": str, "role": str, "is_singing": bool}}.
+    Backward-compatible with plain {"0": "text"} or [{"id": 0, "text": "..."}].
+    """
     if not raw_text:
         return {}
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.IGNORECASE).strip()
@@ -681,15 +1005,27 @@ def _parse_json_id_map(raw_text):
                 break
         else:
             for k, v in parsed.items():
-                if str(k).isdigit() and isinstance(v, str):
-                    out[int(k)] = v.strip()
+                if not str(k).isdigit():
+                    continue
+                if isinstance(v, str):
+                    out[int(k)] = {"text": v.strip(), "role": "", "is_singing": False}
+                elif isinstance(v, dict) and "text" in v:
+                    out[int(k)] = {
+                        "text": str(v.get("text", "")).strip(),
+                        "role": str(v.get("role", "")).strip(),
+                        "is_singing": bool(v.get("is_singing", False)),
+                    }
             return out
 
     if isinstance(parsed, list):
         for row in parsed:
             if isinstance(row, dict) and "id" in row and "text" in row:
                 try:
-                    out[int(row["id"])] = str(row["text"]).strip()
+                    out[int(row["id"])] = {
+                        "text": str(row.get("text", "")).strip(),
+                        "role": str(row.get("role", "")).strip(),
+                        "is_singing": bool(row.get("is_singing", False)),
+                    }
                 except Exception:
                     continue
     return out
@@ -796,7 +1132,7 @@ def call_multi_ai_text(prompt, timeout=AI_TIMEOUT_SEC):
 
 
 def build_story_glossary(segments):
-    glossary = {"characters": {}, "terms": {}}
+    glossary = {"characters": {}, "character_roles": {}, "terms": {}}
     if not segments:
         return glossary
 
@@ -804,10 +1140,12 @@ def build_story_glossary(segments):
         extra = _parse_json_obj(GLOSSARY_EXTRA_JSON)
         if isinstance(extra.get("characters"), dict):
             glossary["characters"].update({str(k): str(v) for k, v in extra["characters"].items()})
+        if isinstance(extra.get("character_roles"), dict):
+            glossary["character_roles"].update({str(k): str(v) for k, v in extra["character_roles"].items()})
         if isinstance(extra.get("terms"), dict):
             glossary["terms"].update({str(k): str(v) for k, v in extra["terms"].items()})
         for k, v in extra.items():
-            if k not in ("characters", "terms") and isinstance(v, str):
+            if k not in ("characters", "character_roles", "terms") and isinstance(v, str):
                 glossary["terms"][str(k)] = v
 
     if not any_ai_ready():
@@ -842,14 +1180,16 @@ Analyze this video transcript excerpt and build a strictly consistent translatio
 Extract:
 1. "characters": every recurring person, sibling, elder, sect, family, clan, or title with ONE fixed spelling across the entire story:
    - e.g. "李长老": "Elder Li" (NEVER "Elderly"!), "张长老": "Elder Zhang", "小雅": "Xiao Ya", "陈默": "Chen Mo", "老田": "Old Tian", "罗家": "Luo family".
-2. "terms": key cultivation, drama, cooking, or equipment terms that must be translated accurately and consistently:
+2. "character_roles": voice role for each character name from:
+   male_lead, male_other, male_elder, female_lead, female_other, female_young, narrator.
+3. "terms": key cultivation, drama, cooking, or equipment terms that must be translated accurately and consistently:
    - e.g. "内门": "Inner Sect", "外门": "Outer Sect", "丹房": "Alchemy Hall", "废药园": "Waste Herb Garden", "敛气佩": "Qi-concealing pendant", "炼气": "Qi Refining", "凝气草": "Qi-Condensing Grass", "化名": "alias", "风声太紧": "things are too hot", "木秀于林，风必摧之": "tall trees catch the wind", "机油": "engine oil", "减压阀"/"压煤气": "gas regulator", "火小了": "the fire is low".
 
 Transcript excerpt:
 {sample_text}
 
 Return STRICT JSON object ONLY:
-{{"characters": {{"原文": "Fixed Name"}}, "terms": {{"原文": "accurate term"}}}}
+{{"characters": {{"原文": "Fixed Name"}}, "character_roles": {{"原文": "male_lead|female_lead|..."}}, "terms": {{"原文": "accurate term"}}}}
 """
     raw, provider = call_multi_ai_text(prompt, timeout=45)
     if raw:
@@ -859,6 +1199,11 @@ Return STRICT JSON object ONLY:
                 sk, sv = str(k).strip(), str(v).strip()
                 if sk and sv and sk not in glossary["characters"]:
                     glossary["characters"][sk] = sv
+        if isinstance(parsed.get("character_roles"), dict):
+            for k, v in parsed["character_roles"].items():
+                sk, sv = str(k).strip(), str(v).strip()
+                if sk and sv in VALID_ROLES and sk not in glossary["character_roles"]:
+                    glossary["character_roles"][sk] = sv
         if isinstance(parsed.get("terms"), dict):
             for k, v in parsed["terms"].items():
                 sk, sv = str(k).strip(), str(v).strip()
@@ -866,7 +1211,9 @@ Return STRICT JSON object ONLY:
                     glossary["terms"][sk] = sv
         print(
             f"[Glossary OK] {provider}: "
-            f"{len(glossary['characters'])} characters, {len(glossary['terms'])} terms locked."
+            f"{len(glossary['characters'])} characters, "
+            f"{len(glossary['character_roles'])} voice roles, "
+            f"{len(glossary['terms'])} terms locked."
         )
     else:
         print("[Glossary Warning] AI unavailable; continuing with fast translation.")
@@ -877,20 +1224,23 @@ def format_glossary_block(glossary, batch_texts=None):
     if not glossary:
         return "None."
     chars = glossary.get("characters") or {}
+    roles = glossary.get("character_roles") or {}
     terms = glossary.get("terms") or {}
     joined = "\n".join(batch_texts or [])
 
-    def pick(d, limit):
+    def pick(d, limit, with_role=False):
         matched, others = [], []
         for k, v in d.items():
+            tag = f" ({roles[k]})" if (with_role and k in roles) else ""
+            entry = f"{k}={v}{tag}"
             if joined and k in joined:
-                matched.append(f"{k}={v}")
+                matched.append(entry)
             else:
-                others.append(f"{k}={v}")
+                others.append(entry)
         return matched + others[:max(0, limit - len(matched))]
 
     lines = []
-    c_list = pick(chars, 35)
+    c_list = pick(chars, 35, with_role=True)
     t_list = pick(terms, 35)
     if c_list:
         lines.append("Locked names: " + "; ".join(c_list))
@@ -903,15 +1253,15 @@ def get_translation_rules():
     if TARGET_LANG == "hi":
         return (
             "1. Use simple, natural everyday spoken Hindi (NOT heavy/pure Sanskritized Hindi).\n"
-            "2. Keep Chinese currency consistently as 'युआन' (yuan). NEVER convert to dollars, bucks, or cents.\n"
+            "2. Keep Chinese currency consistently as 'युआन' (yuan). NEVER convert to dollars, bucks, or cents. Convert Chinese numbers accurately: 一万=10 हजार, 十万=1 लाख, 一百万=10 लाख, 两=टेल/ताएल.\n"
             "3. Keep ALL character names, elder titles, and sect/family names strictly identical to the glossary throughout the whole video.\n"
             "4. Translate meaning and idioms accurately from context: e.g. 丹房=कीमिया कक्ष/पिल रूम, 内门=इनर सेक्ट, 化名=नकली नाम, 风声太紧=माहौल बहुत गर्म है, 机油=इंजन ऑयल, 火小了=आग धीमी है, 减压阀/压煤气=गैस रेगुलेटर, 腥味 on meat=कच्चे मीट की गंध.\n"
             "5. Never repeat a previous line's translation for a different source line. Match pronouns (he/she/I/you) accurately.\n"
             "6. OBEY max_words strictly so every dubbed line finishes cleanly inside its scene before the next cut."
         )
     return (
-        "1. Use short, natural, punchy spoken English suitable for drama/anime/donghua dubbing.\n"
-        "2. Keep Chinese currency consistently as 'yuan'. NEVER convert yuan/kuai into dollars, bucks, USD, or cents.\n"
+        "1. Use short, natural, punchy spoken English suitable for drama/anime/donghua dubbing (NO literal Chinglish; use 'father' rather than 'daddy' in historical scenes).\n"
+        "2. Keep Chinese currency consistently as 'yuan'. NEVER convert yuan/kuai into dollars, bucks, USD, or cents. Convert ALL Chinese numbers accurately: 一万=10,000, 十万=100,000, 五百万=5 million, 五十亿=5 billion, 两=taels (NEVER leave raw pinyin units like 'Wan Liang'!).\n"
         "3. Keep ALL character names, elder titles, and sect/family names strictly locked to the glossary throughout the whole video (e.g. 李长老='Elder Li' NEVER 'Elderly', 张长老='Elder Zhang', 小雅='Xiao Ya' NEVER 'Sharp'/'Xiao Ying', 老田='Old Tian', 罗家='Luo family'). NEVER invent extra names.\n"
         "4. Translate exact real-world meaning & idioms from context: e.g. 内门='Inner Sect' (NEVER 'intersect'), 丹房='Alchemy Hall' (NEVER 'prescription'), 化名='alias' (NEVER 'flower name'), 风声太紧='things are too hot' (NEVER 'Tai Chi'), 木秀于林风必摧之='tall trees catch the wind', 凑够钱了='gathered enough money', 哥活下去='Brother, live on!', 哼='Hmph.', 机油='engine oil' (NOT soy sauce), 火小了='the fire is low', 减压阀/压煤气='gas regulator', 腥味 on meat='gamey/raw smell'.\n"
         "5. Never repeat a previous line's translation for a different source line. Preserve accurate pronouns (I/you/he/she) and clean grammar (e.g. 'Who dares...', 'threat' not 'thread').\n"
@@ -1089,9 +1439,9 @@ def translate_fallback_batch(src_texts):
 
 
 def translate_single_line_with_retry(
-    src_text, dur, glossary, prev_src="", prev_dub="", next_src="", forbidden_text=""
+    src_text, dur, glossary, prev_src="", prev_dub="", next_src="", forbidden_text="", num_hint=""
 ):
-    if not forbidden_text and src_text in TRANSLATION_CACHE:
+    if not forbidden_text and not num_hint and src_text in TRANSLATION_CACHE:
         cached = TRANSLATION_CACHE[src_text]
         if not has_cjk(cached):
             return cached, "cache"
@@ -1103,10 +1453,12 @@ def translate_single_line_with_retry(
     max_words = max_words_for_dur(dur)
     extra_guard = ""
     if forbidden_text:
-        extra_guard = (
+        extra_guard += (
             f'\nCRITICAL: Do NOT repeat or copy this previous line: "{forbidden_text}". '
             f"Translate ONLY the CURRENT line accurately."
         )
+    if num_hint:
+        extra_guard += f"\nCRITICAL NUMBER CHECK: {num_hint}. Fix the number accurately!"
 
     prompt = (
         f"Translate the CURRENT dialogue line into ONE short, natural {lang_name} dub line "
@@ -1286,7 +1638,12 @@ def snap_segments_to_vocal_onset(segments, vocals_wav):
     return segments
 
 
-def merge_short_segments(segments, max_gap=0.18, min_dur=0.6, max_merged_dur=7.5):
+def _ends_sentence(text):
+    t = (text or "").rstrip()
+    return bool(t) and t[-1] in "。！？.?!；;"
+
+
+def merge_short_segments(segments, max_gap=0.40, min_dur=0.90, max_merged_dur=9.0):
     if not segments:
         return []
     merged = [dict(segments[0])]
@@ -1296,7 +1653,8 @@ def merge_short_segments(segments, max_gap=0.18, min_dur=0.6, max_merged_dur=7.5
         prev_dur = float(prev["end"]) - float(prev["start"])
         cur_dur = float(cur["end"]) - float(cur["start"])
         total_dur = float(cur["end"]) - float(prev["start"])
-        if gap <= max_gap and total_dur <= max_merged_dur and (prev_dur < min_dur or cur_dur < min_dur):
+        incomplete_prev = (not _ends_sentence(prev["src_text"])) and (gap <= max_gap)
+        if gap <= max_gap and total_dur <= max_merged_dur and (prev_dur < min_dur or cur_dur < min_dur or incomplete_prev):
             sep = "" if (has_cjk(prev["src_text"]) and has_cjk(cur["src_text"])) else " "
             prev["end"] = cur["end"]
             prev["src_text"] = (prev["src_text"] + sep + cur["src_text"]).strip()
@@ -1312,7 +1670,7 @@ def transcribe_with_whisper(audio_wav, total_dur, is_isolated_vocals=False):
     init_prompt = "以下是清晰的普通话对白，请准确识别人名、称呼和标点符号。" if SRC_LANG == "zh" else None
 
     print(
-        f"Transcribing with faster-whisper ({WHISPER_MODEL_SIZE}, "
+        f"Transcribing with faster-whisper ({WHISPER_MODEL_SIZE}, task=transcribe, "
         f"beam={WHISPER_BEAM_SIZE}, best_of=1, temp=0.0, vad=True, "
         f"word_ts={WORD_TIMESTAMPS}, vocals_only={is_isolated_vocals})..."
     )
@@ -1320,6 +1678,7 @@ def transcribe_with_whisper(audio_wav, total_dur, is_isolated_vocals=False):
     def _run_transcribe(use_vad):
         kwargs = {
             "language": lang_arg,
+            "task": "transcribe",  # STRICT: never use Whisper translate mode!
             "beam_size": WHISPER_BEAM_SIZE,
             "best_of": 1,
             "temperature": 0.0,
@@ -1408,12 +1767,13 @@ def translate_batch_multi_ai(batch_segments, glossary, prev_context):
             "id": i,
             "dur": round(max(0.4, s["end"] - s["start"]), 2),
             "max_words": max_words_for_dur(s["end"] - s["start"]),
+            "pitch_hint": s.get("pitch_hint", "unknown"),
             "text": s["src_text"],
         }
         for i, s in enumerate(batch_segments)
     ]
     ctx_lines = "\n".join(
-        f"- {c['src_text']} => {c['text']}" for c in prev_context[-3:]
+        f"- [{c.get('role', '?')}] {c['src_text']} => {c['text']}" for c in prev_context[-4:]
     ) or "(start of video)"
     batch_texts = [s["src_text"] for s in batch_segments]
 
@@ -1421,6 +1781,9 @@ def translate_batch_multi_ai(batch_segments, glossary, prev_context):
 You are a professional drama/donghua dubbing translator translating into {lang_name}.
 Follow these rules strictly:
 {get_translation_rules()}
+7. Assign "role" for each line using context, kinship terms (公主/母后/表姐/小姐/丫鬟=female; 本王/父王/老夫=male_elder; 公子/少爷=male), AND "pitch_hint":
+   male_lead, male_other, male_elder, female_lead, female_other, female_young, narrator.
+8. Set "is_singing": true ONLY when a character is singing song lyrics (NOT normal dialogue).
 
 Locked Story Glossary:
 {format_glossary_block(glossary, batch_texts)}
@@ -1432,7 +1795,7 @@ Input JSON (translate EVERY item accurately with its EXACT matching "id", stayin
 {json.dumps(items, ensure_ascii=False)}
 
 Return STRICT JSON array ONLY with the SAME "id" values:
-[{{"id": 0, "text": "Short natural line"}}]
+[{{"id": 0, "text": "Short natural line", "role": "male_lead", "is_singing": false}}]
 """
 
     for name, fn in _get_ai_providers(prompt, timeout=AI_TIMEOUT_SEC):
@@ -1453,6 +1816,7 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE, 
     fallback_count = 0
     raw_kept = 0
     dedup_fixed = 0
+    sing_count = 0
 
     for batch_num, start_idx in enumerate(range(0, total, batch_size), 1):
         check_deadline("translation")
@@ -1468,11 +1832,13 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE, 
         ai_hits = 0
         if uncached_texts and any_ai_ready():
             print(f"Translating {start_idx + 1}-{start_idx + len(batch)}/{total} via Multi-AI...")
-            mapping, provider_used = translate_batch_multi_ai(batch, glossary, translated[-3:])
+            mapping, provider_used = translate_batch_multi_ai(batch, glossary, translated[-4:])
             for local_i, seg in enumerate(batch):
-                cand_check = enforce_translation_rules(seg["src_text"], mapping.get(local_i, ""))
-                if cand_check and not has_cjk(cand_check):
-                    ai_hits += 1
+                row = mapping.get(local_i) or {}
+                if isinstance(row, dict):
+                    cand_check = enforce_translation_rules(seg["src_text"], row.get("text", ""))
+                    if row.get("is_singing") or (cand_check and not has_cjk(cand_check)):
+                        ai_hits += 1
 
         fb_map = {}
         if uncached_texts and ai_hits == 0:
@@ -1490,11 +1856,26 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE, 
             if not src:
                 continue
 
+            f0 = seg.get("f0")
+            ai_row = mapping.get(local_i) if isinstance(mapping.get(local_i), dict) else {}
+            raw_role = ai_row.get("role", "") if ai_row else ""
+            is_sing = bool(ai_row.get("is_singing", False)) if (ai_row and KEEP_ORIGINAL_SINGING) else False
+            final_role = reconcile_role_with_pitch(raw_role, f0)
+
             prev_seg = batch_resolved[-1] if batch_resolved else (translated[-1] if translated else None)
             prev_src = prev_seg["src_text"] if prev_seg else ""
             prev_out = prev_seg["text"] if prev_seg else ""
             next_src = segments[global_i + 1]["src_text"] if global_i + 1 < total else ""
             dur = max(0.4, float(seg["end"]) - float(seg["start"]))
+
+            if is_sing:
+                sing_count += 1
+                batch_resolved.append({
+                    "start": seg["start"], "end": seg["end"], "src_text": src,
+                    "text": enforce_translation_rules(src, ai_row.get("text", "")),
+                    "role": final_role, "f0": f0, "is_singing": True, "source": provider_used,
+                })
+                continue
 
             if src in TRANSLATION_CACHE and not has_cjk(TRANSLATION_CACHE[src]):
                 out_text = enforce_translation_rules(src, TRANSLATION_CACHE[src])
@@ -1502,22 +1883,25 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE, 
                 if src in fb_map:
                     fallback_count += 1
                 batch_resolved.append({
-                    "start": seg["start"], "end": seg["end"], "src_text": src, "text": out_text, "source": src_tag
+                    "start": seg["start"], "end": seg["end"], "src_text": src,
+                    "text": out_text, "role": final_role, "f0": f0, "is_singing": False, "source": src_tag,
                 })
                 continue
 
-            cand = enforce_translation_rules(src, mapping.get(local_i, ""))
+            cand = enforce_translation_rules(src, ai_row.get("text", "") if ai_row else "")
             if (not cand or has_cjk(cand)) and src in fb_map:
                 cand = enforce_translation_rules(src, fb_map[src])
                 if cand and not has_cjk(cand):
                     TRANSLATION_CACHE[src] = cand
                     fallback_count += 1
                     batch_resolved.append({
-                        "start": seg["start"], "end": seg["end"], "src_text": src, "text": cand, "source": "backup"
+                        "start": seg["start"], "end": seg["end"], "src_text": src,
+                        "text": cand, "role": final_role, "f0": f0, "is_singing": False, "source": "backup",
                     })
                     continue
 
-            is_bad = (not cand) or has_cjk(cand)
+            num_err = check_number_consistency(src, cand) if (cand and not has_cjk(cand)) else ""
+            is_bad = (not cand) or has_cjk(cand) or bool(num_err)
             is_dup = (
                 not is_bad
                 and bool(prev_out)
@@ -1530,17 +1914,22 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE, 
                 TRANSLATION_CACHE[src] = cand
                 ai_count += 1
                 batch_resolved.append({
-                    "start": seg["start"], "end": seg["end"], "src_text": src, "text": cand, "source": provider_used
+                    "start": seg["start"], "end": seg["end"], "src_text": src,
+                    "text": cand, "role": final_role, "f0": f0, "is_singing": False, "source": provider_used,
                 })
             elif ai_hits > 0 and single_ai_used < MAX_SINGLE_AI_PER_BATCH and any_ai_ready():
                 single_ai_used += 1
-                if is_dup:
+                if num_err:
+                    QA_STATS["number_mismatches"] += 1
+                    print(f"[Number Guard] Line {global_i + 1}: {num_err} -> retrying")
+                elif is_dup:
                     dedup_fixed += 1
                     print(f"[Dup Guard] Re-translating line {global_i + 1}")
                 forbidden = prev_out if is_dup else ""
                 retried_text, source = translate_single_line_with_retry(
                     src, dur, glossary,
-                    prev_src=prev_src, prev_dub=prev_out, next_src=next_src, forbidden_text=forbidden,
+                    prev_src=prev_src, prev_dub=prev_out, next_src=next_src,
+                    forbidden_text=forbidden, num_hint=num_err,
                 )
                 retried_text = enforce_translation_rules(src, retried_text)
                 if retried_text and not has_cjk(retried_text):
@@ -1548,17 +1937,32 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE, 
                         TRANSLATION_CACHE[src] = retried_text
                     ai_count += 1
                     batch_resolved.append({
-                        "start": seg["start"], "end": seg["end"], "src_text": src, "text": retried_text, "source": source
+                        "start": seg["start"], "end": seg["end"], "src_text": src,
+                        "text": retried_text, "role": final_role, "f0": f0, "is_singing": False, "source": source,
+                    })
+                elif cand and not has_cjk(cand):
+                    batch_resolved.append({
+                        "start": seg["start"], "end": seg["end"], "src_text": src,
+                        "text": cand, "role": final_role, "f0": f0, "is_singing": False, "source": provider_used,
                     })
                 else:
                     extra_fb_needed.append(len(batch_resolved))
                     batch_resolved.append({
-                        "start": seg["start"], "end": seg["end"], "src_text": src, "text": "", "source": "pending"
+                        "start": seg["start"], "end": seg["end"], "src_text": src,
+                        "text": "", "role": final_role, "f0": f0, "is_singing": False, "source": "pending",
                     })
+            elif cand and not has_cjk(cand) and num_err:
+                QA_STATS["number_mismatches"] += 1
+                print(f"[Number Guard Warn] Line {global_i + 1}: {num_err}")
+                batch_resolved.append({
+                    "start": seg["start"], "end": seg["end"], "src_text": src,
+                    "text": cand, "role": final_role, "f0": f0, "is_singing": False, "source": provider_used,
+                })
             else:
                 extra_fb_needed.append(len(batch_resolved))
                 batch_resolved.append({
-                    "start": seg["start"], "end": seg["end"], "src_text": src, "text": "", "source": "pending"
+                    "start": seg["start"], "end": seg["end"], "src_text": src,
+                    "text": "", "role": final_role, "f0": f0, "is_singing": False, "source": "pending",
                 })
 
         if extra_fb_needed:
@@ -1586,7 +1990,9 @@ def translate_all_segments(segments, glossary, batch_size=TRANSLATE_BATCH_SIZE, 
 
     print(
         f"Translated {len(translated)}/{total} lines "
-        f"(Multi-AI: {ai_count}, Backup: {fallback_count}, Dup-fixed: {dedup_fixed}, Raw kept: {raw_kept})."
+        f"(Multi-AI: {ai_count}, Backup: {fallback_count}, Singing: {sing_count}, "
+        f"Dup-fixed: {dedup_fixed}, Num-flagged: {QA_STATS['number_mismatches']}, "
+        f"Pitch-overrides: {QA_STATS['role_pitch_overrides']}, Raw kept: {raw_kept})."
     )
 
     if total > 0 and raw_kept > total * 0.5:
@@ -1603,6 +2009,26 @@ def format_ts(sec):
     return f"{m:02d}:{s:02d}"
 
 
+def write_qa_report(translated_segs, glossary, singing_spans, out_path):
+    voice_table = VOICE_CAST.get(TARGET_LANG, VOICE_CAST["en"])
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(
+            f"=== QA REPORT ({TARGET_LANG.upper()}) | Lines={len(translated_segs)} | "
+            f"SingingSpans={len(singing_spans)} | NumFlagged={QA_STATS['number_mismatches']} | "
+            f"PitchOverrides={QA_STATS['role_pitch_overrides']} ===\n"
+        )
+        if singing_spans:
+            f.write(f"Singing spans restored: {singing_spans}\n")
+        f.write(f"Glossary chars={len(glossary.get('characters', {}))}, terms={len(glossary.get('terms', {}))}\n\n")
+        for s in translated_segs:
+            role = s.get("role", "male_lead")
+            voice = "ORIGINAL_SONG" if (KEEP_ORIGINAL_SINGING and s.get("is_singing")) else voice_table.get(role, VOICE)
+            f.write(
+                f"[{format_ts(s['start'])}->{format_ts(s['end'])}] ({role} | {voice} | f0={s.get('f0')} | {s.get('source', '?')}) "
+                f"SRC: {s.get('src_text', '')} || DUB: {s.get('text', '')}\n"
+            )
+
+
 def build_chapters(translated_segs, total_dur):
     if not translated_segs:
         return "00:00 Story Begins"
@@ -1611,7 +2037,7 @@ def build_chapters(translated_segs, total_dur):
     for t in range(step, int(total_dur) - 60, step):
         snippet = ""
         for seg in translated_segs:
-            if seg["start"] >= t:
+            if seg["start"] >= t and not seg.get("is_singing"):
                 words = (seg.get("text") or "").split()[:6]
                 snippet = " ".join(words).strip(".,!?")
                 break
@@ -1763,6 +2189,27 @@ def clean_tts_text(text):
     return re.sub(r"\s+", " ", re.sub(pattern, " ", out)).strip()
 
 
+HEAD_TAIL_TRIM_AF = (
+    "silenceremove=start_periods=1:start_threshold=-42dB:start_silence=0.04,"
+    "areverse,"
+    "silenceremove=start_periods=1:start_threshold=-42dB:start_silence=0.04,"
+    "areverse"
+)
+
+
+def build_atempo_filter(speed):
+    parts = []
+    rem = float(speed)
+    while rem > 2.0:
+        parts.append("atempo=2.0")
+        rem /= 2.0
+    while rem < 0.5:
+        parts.append("atempo=0.5")
+        rem /= 0.5
+    parts.append(f"atempo={rem:.4f}")
+    return ",".join(parts)
+
+
 def _decode_mp3_to_pcm(raw_mp3, sr_target=24000, af=None, max_dur=None):
     cmd = ["ffmpeg", "-v", "error", "-i", raw_mp3]
     if af:
@@ -1779,16 +2226,21 @@ def _decode_mp3_to_pcm(raw_mp3, sr_target=24000, af=None, max_dur=None):
     return np.frombuffer(res.stdout[:n_bytes], dtype=np.float32).copy()
 
 
-async def tts_one(text, out_mp3):
+async def tts_one(text, out_mp3, role=None):
     clean = clean_tts_text(text)
     if not clean or not SPEAKABLE_RE.search(clean):
         return False
+    voice_table = VOICE_CAST.get(TARGET_LANG, VOICE_CAST["en"])
+    voice = voice_table.get(role, VOICE) if role else VOICE
+    rate, pitch = ROLE_PROSODY.get(role, ("+0%", "+0Hz")) if role else ("+0%", "+0Hz")
     for attempt in range(TTS_RETRIES):
         try:
-            await asyncio.wait_for(
-                edge_tts.Communicate(clean, VOICE).save(out_mp3),
-                timeout=TTS_TIMEOUT_SEC,
-            )
+            try:
+                comm = edge_tts.Communicate(clean, voice, rate=rate, pitch=pitch)
+                await asyncio.wait_for(comm.save(out_mp3), timeout=TTS_TIMEOUT_SEC)
+            except Exception:
+                comm = edge_tts.Communicate(clean, voice)
+                await asyncio.wait_for(comm.save(out_mp3), timeout=TTS_TIMEOUT_SEC)
             if os.path.exists(out_mp3) and os.path.getsize(out_mp3) >= 400:
                 return True
         except asyncio.TimeoutError:
@@ -1813,12 +2265,13 @@ async def _tts_batch_async(segments, temp_dir, concurrency=TTS_CONCURRENCY):
     abort_tts = False
     total = len(segments)
 
-    async def worker(idx, text):
+    async def worker(idx, seg):
         nonlocal done, ok_count, consec_fail, abort_tts
         if abort_tts:
             results[idx] = ""
             return
-        if not text or not SPEAKABLE_RE.search(clean_tts_text(text)):
+        text = seg.get("text", "")
+        if (KEEP_ORIGINAL_SINGING and seg.get("is_singing")) or not text or not SPEAKABLE_RE.search(clean_tts_text(text)):
             results[idx] = ""
             done += 1
             if done % 100 == 0 or done == total:
@@ -1831,7 +2284,7 @@ async def _tts_batch_async(segments, temp_dir, concurrency=TTS_CONCURRENCY):
             if abort_tts or time.time() >= DEADLINE_TS:
                 results[idx] = ""
                 return
-            ok = await tts_one(text, raw_mp3)
+            ok = await tts_one(text, raw_mp3, role=seg.get("role"))
         results[idx] = raw_mp3 if ok else ""
         done += 1
         if ok:
@@ -1852,7 +2305,7 @@ async def _tts_batch_async(segments, temp_dir, concurrency=TTS_CONCURRENCY):
         if abort_tts:
             break
         chunk = segments[start_i:start_i + 100]
-        await asyncio.gather(*(worker(start_i + k, seg.get("text", "")) for k, seg in enumerate(chunk)))
+        await asyncio.gather(*(worker(start_i + k, seg) for k, seg in enumerate(chunk)))
     return results
 
 
@@ -1869,16 +2322,20 @@ def _fit_one_clip(args):
 
         raw_slot_dur = max(0.18, end_t - start_t)
         if next_start is not None:
-            allowed_until_next = next_start - start_t - 0.04
+            allowed_until_next = next_start - start_t - 0.06
             if allowed_until_next <= 0.15:
                 max_slot_dur = max(0.12, min(raw_slot_dur, total_dur - start_t - 0.05))
             else:
-                max_slot_dur = min(raw_slot_dur + 0.30, allowed_until_next)
+                # Borrow up to 1.0s of trailing gap before accelerating speech
+                max_slot_dur = min(raw_slot_dur + 1.0, allowed_until_next)
                 max_slot_dur = max(0.15, min(max_slot_dur, total_dur - start_t - 0.05))
         else:
             max_slot_dur = max(0.18, total_dur - start_t - 0.10)
 
-        clip = _decode_mp3_to_pcm(raw_mp3, sr_target=sr_target)
+        # Trim ONLY leading/trailing dead air — preserves natural internal comma pauses!
+        clip = _decode_mp3_to_pcm(raw_mp3, sr_target=sr_target, af=HEAD_TAIL_TRIM_AF)
+        if clip is None or len(clip) == 0:
+            clip = _decode_mp3_to_pcm(raw_mp3, sr_target=sr_target)
         if clip is None or len(clip) == 0:
             return j, 0, None
 
@@ -1893,7 +2350,7 @@ def _fit_one_clip(args):
         if tts_dur > max_slot_dur:
             ratio = min(tts_dur / max_slot_dur, MAX_ATEMPO)
             fade_st = max(0.0, max_slot_dur - 0.04)
-            af = f"atempo={ratio:.4f},afade=t=out:st={fade_st:.3f}:d=0.04"
+            af = f"{HEAD_TAIL_TRIM_AF},{build_atempo_filter(ratio)},afade=t=out:st={fade_st:.3f}:d=0.04"
             fitted = _decode_mp3_to_pcm(raw_mp3, sr_target=sr_target, af=af, max_dur=max_slot_dur)
             if fitted is not None and len(fitted) > 0:
                 clip = fitted
@@ -1927,7 +2384,7 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
         return
 
     segments = sorted(segments, key=lambda x: x["start"])
-    print(f"Generating {len(segments)} Edge-TTS lines (concurrency={TTS_CONCURRENCY}, timeout={TTS_TIMEOUT_SEC}s)...")
+    print(f"Generating {len(segments)} Edge-TTS multi-voice lines (concurrency={TTS_CONCURRENCY}, timeout={TTS_TIMEOUT_SEC}s)...")
     mp3_map = asyncio.run(_tts_batch_async(segments, temp_dir, concurrency=TTS_CONCURRENCY))
 
     num_segs = len(segments)
@@ -2217,12 +2674,13 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     # from BGM/fighting AND Whisper listens strictly to isolated pure Chinese speech!
     bg_source = None
     whisper_wav = ""
+    voc_44k_wav = ""
     is_isolated_vocals = False
 
     if USE_SEPARATOR:
         try:
             t0 = time.time()
-            bg_source, whisper_wav = separate_audio_with_demucs(
+            bg_source, whisper_wav, voc_44k_wav = separate_audio_with_demucs(
                 part_mp4, part_dir, av_offset=av_offset, target_dur=v_dur
             )
             is_isolated_vocals = True
@@ -2242,6 +2700,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
                 wf.write(warn_msg)
             bg_source = None
             whisper_wav = ""
+            voc_44k_wav = ""
             is_isolated_vocals = False
 
     if not whisper_wav:
@@ -2249,12 +2708,21 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
         sync_af = build_sync_audio_filter(av_offset, v_dur, sr=16000, channels=1)
         run_cmd(["ffmpeg", "-y", "-i", part_mp4, "-vn", "-af", sync_af, "-ac", "1", "-ar", "16000", whisper_wav], timeout=300)
 
-    # Stage 2: Whisper Transcription (word_timestamps=True + vocals-only onset snap!)
+    # Stage 2: Whisper Transcription (task="transcribe", word_timestamps=True + vocals-only onset snap!)
     set_status("whisper", f"part {part_num}")
     t0 = time.time()
     raw_segs = transcribe_with_whisper(whisper_wav, v_dur, is_isolated_vocals=is_isolated_vocals)
+
+    # Compute acoustic F0 pitch hints & detect untranscribed singing gaps BEFORE deleting whisper_wav
+    attach_pitch_hints(raw_segs, whisper_wav)
+    gap_singing_spans = (
+        detect_untranscribed_singing_gaps(whisper_wav, raw_segs, v_dur)
+        if (is_isolated_vocals and KEEP_ORIGINAL_SINGING)
+        else []
+    )
     if os.path.exists(whisper_wav):
         os.remove(whisper_wav)
+
     raw_path = os.path.join(OUTPUT_DIR, f"raw_segments_{TARGET_LANG}_part_{part_num}.json")
     with open(raw_path, "w", encoding="utf-8") as f:
         json.dump(raw_segs, f, ensure_ascii=False, indent=2)
@@ -2269,7 +2737,7 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
         json.dump(glossary, f, ensure_ascii=False, indent=2)
     print(f"Saved locked glossary: {glossary_path} ({(time.time() - t0):.1f}s)")
 
-    # Stage 4: Translation
+    # Stage 4: Translation (Multi-voice role tagging + number validator + singing detection)
     set_status("translation", f"part {part_num}")
     t0 = time.time()
     script_path = os.path.join(OUTPUT_DIR, f"dubbed_script_{TARGET_LANG}_part_{part_num}.json")
@@ -2278,12 +2746,23 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     )
     with open(script_path, "w", encoding="utf-8") as f:
         json.dump(translated_segs, f, ensure_ascii=False, indent=2)
-    print(f"[Stage Time] Translation done in {(time.time() - t0) / 60:.1f} min (saved {script_path})")
 
-    sample_script = " ".join([s["text"] for s in translated_segs[:80] if s.get("text")])
+    all_singing_spans = list(gap_singing_spans)
+    if KEEP_ORIGINAL_SINGING and is_isolated_vocals:
+        for s in translated_segs:
+            if s.get("is_singing"):
+                all_singing_spans.append((max(0.0, float(s["start"]) - 0.35), float(s["end"]) + 0.35))
+    all_singing_spans = merge_time_spans(all_singing_spans)
+    QA_STATS["singing_spans"] = len(all_singing_spans)
+
+    qa_path = os.path.join(OUTPUT_DIR, f"qa_report_{TARGET_LANG}_part_{part_num}.txt")
+    write_qa_report(translated_segs, glossary, all_singing_spans, qa_path)
+    print(f"[Stage Time] Translation done in {(time.time() - t0) / 60:.1f} min (saved {script_path}, {qa_path})")
+
+    sample_script = " ".join([s["text"] for s in translated_segs[:80] if s.get("text") and not s.get("is_singing")])
     chapters_text = build_chapters(translated_segs, v_dur)
 
-    # Stage 5: Edge-TTS & Sample-Accurate Timeline
+    # Stage 5: Edge-TTS Multi-Voice & Sample-Accurate Timeline
     set_status("tts", f"part {part_num}")
     t0 = time.time()
     merged_audio = os.path.join(part_dir, "merged_dub.wav")
@@ -2291,8 +2770,9 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
     shutil.rmtree(temp_dir, ignore_errors=True)
     print(f"[Stage Time] Edge-TTS & timeline done in {(time.time() - t0) / 60:.1f} min")
 
-    # Stage 6: Clean Audio Mix & PTS-Matched Video Mux
-    # STRICT GUARANTEE: bg_source is ONLY Demucs no_vocals.wav (fighting/BGM, ZERO Chinese speech) OR None!
+    # Stage 6: Clean Audio Mix + Smooth Singing Restore + PTS-Matched Video Mux
+    # STRICT GUARANTEE: Spoken Chinese is NEVER mixed back in; original song audio is restored
+    # ONLY inside verified singing spans when Demucs succeeded & KEEP_ORIGINAL_SINGING=1.
     set_status("muxing", f"part {part_num}")
     main_dub_mp4 = os.path.join(part_dir, f"main_part_{part_num}.mp4")
     v_delay_ms = int(round(v_start * 1000.0)) if v_start > 0.015 else 0
@@ -2308,33 +2788,60 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
                 f"Mixing CLEAN Demucs BGM/Fighting (vol={BG_VOLUME}) + {TARGET_LANG.upper()} dub "
                 f"(vol={DUB_VOLUME}, auto-ducking=strong, v_delay={v_delay_ms}ms)..."
             )
-            filter_complex = (
+            mix_fc = (
                 f"[{bg_in}]{pad_trim},volume={BG_VOLUME}[bg];"
                 f"[{dub_in}]{pad_trim},volume={DUB_VOLUME},asplit=2[dub_sc][dub_mix];"
                 f"[bg][dub_sc]sidechaincompress=threshold=0.015:ratio=14:attack=5:release=260[bg_duck];"
                 f"[bg_duck][dub_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-                f"alimiter=limit=0.95{delay_suffix}[outa]"
+                f"alimiter=limit=0.95[outa]"
             )
         else:
-            filter_complex = (
+            mix_fc = (
                 f"[{bg_in}]{pad_trim},volume={BG_VOLUME}[bg];"
                 f"[{dub_in}]{pad_trim},volume={DUB_VOLUME}[dub];"
                 f"[bg][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-                f"alimiter=limit=0.95{delay_suffix}[outa]"
+                f"alimiter=limit=0.95[outa]"
             )
-        run_cmd([
-            "ffmpeg", "-y",
-            *inputs,
-            "-filter_complex", filter_complex,
-            "-map", "0:v:0",
-            "-map", "[outa]",
-            "-c:v", "copy",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-movflags", "+faststart",
-            "-t", out_t,
-            main_dub_mp4,
-        ], timeout=600)
+
+        if KEEP_ORIGINAL_SINGING and all_singing_spans and voc_44k_wav and os.path.exists(voc_44k_wav):
+            mixed_pre_wav = os.path.join(part_dir, "mixed_pre.wav")
+            # Build synced pre-mix WAV (no v_delay yet so sample 0 matches bg_source & voc_44k_wav!)
+            run_cmd([
+                "ffmpeg", "-y",
+                "-i", bg_source, "-i", merged_audio,
+                "-filter_complex", mix_fc.replace("[1:a]", "[0:a]").replace("[2:a]", "[1:a]"),
+                "-map", "[outa]",
+                "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2",
+                mixed_pre_wav,
+            ], timeout=600)
+            blend_singing_spans_into_mix(mixed_pre_wav, bg_source, voc_44k_wav, all_singing_spans)
+            final_af = f"{pad_trim}{delay_suffix},alimiter=limit=0.95"
+            run_cmd([
+                "ffmpeg", "-y",
+                "-i", part_mp4, "-i", mixed_pre_wav,
+                "-filter_complex", f"[1:a]{final_af}[outa]",
+                "-map", "0:v:0", "-map", "[outa]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart", "-t", out_t,
+                main_dub_mp4,
+            ], timeout=600)
+            if os.path.exists(mixed_pre_wav):
+                os.remove(mixed_pre_wav)
+        else:
+            filter_complex = mix_fc.replace("alimiter=limit=0.95[outa]", f"alimiter=limit=0.95{delay_suffix}[outa]")
+            run_cmd([
+                "ffmpeg", "-y",
+                *inputs,
+                "-filter_complex", filter_complex,
+                "-map", "0:v:0",
+                "-map", "[outa]",
+                "-c:v", "copy",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-movflags", "+faststart",
+                "-t", out_t,
+                main_dub_mp4,
+            ], timeout=600)
     else:
         print(
             f"Muxing PURE {TARGET_LANG.upper()} dub ONLY (original Chinese track MUTED, v_delay={v_delay_ms}ms)..."
@@ -2357,10 +2864,9 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
             main_dub_mp4,
         ], timeout=600)
 
-    if os.path.exists(merged_audio):
-        os.remove(merged_audio)
-    if bg_source and os.path.exists(bg_source):
-        os.remove(bg_source)
+    for cleanup_f in (merged_audio, bg_source, voc_44k_wav):
+        if cleanup_f and os.path.exists(cleanup_f):
+            os.remove(cleanup_f)
 
     # Stage 7: Optional Intro/Outro + Metadata + Thumbnail
     set_status("finalize", f"part {part_num}")
@@ -2396,7 +2902,9 @@ def main():
             f"[Config] PART_MIN={PART_MINUTES}, WHISPER={WHISPER_MODEL_SIZE} "
             f"(beam={WHISPER_BEAM_SIZE}, word_ts={WORD_TIMESTAMPS}), "
             f"SEP={USE_SEPARATOR}, KEEP_BG={KEEP_ORIG_AUDIO}, BG_VOL={BG_VOLUME}, "
-            f"SKIP_UNTRANSLATED={SKIP_UNTRANSLATED_TTS}, MAX_RUNTIME_MIN={MAX_RUNTIME_MIN}"
+            f"PITCH_GUARD={USE_PITCH_GUARD}, KEEP_SINGING={KEEP_ORIGINAL_SINGING}, "
+            f"MAX_ATEMPO={MAX_ATEMPO}, SKIP_UNTRANSLATED={SKIP_UNTRANSLATED_TTS}, "
+            f"MAX_RUNTIME_MIN={MAX_RUNTIME_MIN}"
         )
         print(
             f"[Keys Loaded] GEMINI={bool(GEMINI_API_KEY)}, GROQ={bool(GROQ_API_KEY)}, "
@@ -2439,7 +2947,7 @@ def main():
                     "-t", str(dur_s),
                     "-i", raw_video,
                     "-map", "0:v:0",
-                    "-map", "0:a:0",
+                    "-map", "0:a:0?",
                     "-c", "copy",
                     "-avoid_negative_ts", "make_zero",
                     part_mp4,
