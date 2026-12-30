@@ -24,12 +24,13 @@ on:
           - zh
           - auto
       whisper_model:
-        description: "Whisper model (small = accurate sync [recommended], base = faster)"
+        description: "Whisper model (small = accurate sync [recommended], medium = best Chinese, base = faster)"
         required: false
         default: "small"
         type: choice
         options:
           - small
+          - medium
           - base
       part_minutes:
         description: "Har part kitne minute ka ho (30 = safe with Demucs, 20 = fastest, 45/60 = slow)"
@@ -103,6 +104,9 @@ jobs:
           if [ "${{ github.event.inputs.use_separator }}" = "1" ]; then
             python -c "import torch, torchaudio, demucs, demucs.pretrained, demucs.apply; print('DEMUCS_OK', torch.__version__)"
           fi
+          if [ "${{ github.event.inputs.upload_to_youtube }}" = "1" ]; then
+            python -c "import googleapiclient.discovery, google.oauth2.credentials; print('YOUTUBE_API_OK')"
+          fi
 
       - name: Run Auto-Dubbing Bot
         env:
@@ -111,7 +115,7 @@ jobs:
           LANGUAGE: ${{ github.event.inputs.target_lang }}
           SRC_LANG: ${{ github.event.inputs.src_lang }}
           WHISPER_MODEL: ${{ github.event.inputs.whisper_model }}
-          WHISPER_BEAM_SIZE: "1"
+          WHISPER_BEAM_SIZE: "5"
           WORD_TIMESTAMPS: "1"
           PART_MINUTES: ${{ github.event.inputs.part_minutes }}
           START_PART: ${{ github.event.inputs.start_part }}
@@ -119,10 +123,12 @@ jobs:
           UPLOAD_TO_YOUTUBE: ${{ github.event.inputs.upload_to_youtube }}
           USE_INTRO_OUTRO: "0"
           USE_AUTO_DUCKING: "1"
+          USE_PITCH_GUARD: "1"
+          KEEP_ORIGINAL_SINGING: "1"
           DEMUCS_MODEL: "htdemucs"
           BG_VOLUME: "0.45"
           DUB_VOLUME: "1.65"
-          MAX_ATEMPO: "1.85"
+          MAX_ATEMPO: "1.45"
           TTS_CONCURRENCY: "4"
           TTS_TIMEOUT_SEC: "20"
           TTS_RETRIES: "2"
