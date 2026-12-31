@@ -1,4 +1,4 @@
-name: Auto-Dubbing Bot (Clean Fighting Audio + Exact Sync)
+name: Auto-Dubbing Bot (OCR Exact Subtitle Voice + Clean Audio)
 
 on:
   workflow_dispatch:
@@ -15,8 +15,16 @@ on:
         options:
           - en
           - hi
+      sub_source:
+        description: "Subtitle kahan se le? (ocr = video ke English subtitle directly padho [DEFAULT], whisper = bina subtitle wali Chinese video)"
+        required: false
+        default: "ocr"
+        type: choice
+        options:
+          - ocr
+          - whisper
       src_lang:
-        description: "Video ki original bhasha (zh = Chinese, auto = detect)"
+        description: "Video ki original audio bhasha (sirf whisper fallback ke liye)"
         required: false
         default: "zh"
         type: choice
@@ -24,7 +32,7 @@ on:
           - zh
           - auto
       whisper_model:
-        description: "Whisper model (small = accurate sync [recommended], medium = best Chinese, base = faster)"
+        description: "Whisper model (sirf whisper fallback ke liye)"
         required: false
         default: "small"
         type: choice
@@ -48,7 +56,7 @@ on:
         default: "1"
         type: string
       use_separator:
-        description: "Fighting/BGM chahiye? (1 = Chinese voice hatao + fighting rakho [default], 0 = sirf English, BG mute)"
+        description: "Fighting/BGM chahiye? (1 = Chinese voice hatao + fighting rakho [default], 0 = sirf dub voice, BG mute)"
         required: false
         default: "1"
         type: choice
@@ -81,14 +89,15 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y ffmpeg fonts-dejavu-core libsndfile1
+          sudo apt-get install -y ffmpeg fonts-dejavu-core libsndfile1 tesseract-ocr tesseract-ocr-eng
           ffmpeg -version | head -n 1
+          tesseract --version | head -n 1
 
       - name: Install core Python dependencies
         run: |
           pip install --upgrade pip
           pip install --no-cache-dir \
-            requests numpy soundfile gdown edge-tts faster-whisper Pillow \
+            opencv-python-headless requests numpy soundfile gdown edge-tts faster-whisper Pillow \
             google-api-python-client google-auth google-auth-httplib2 google-auth-oauthlib
 
       - name: Install Demucs CPU-only (only when use_separator=1)
@@ -100,7 +109,7 @@ jobs:
       - name: Verify script & imports
         run: |
           python -m py_compile story_test_bot.py
-          python -c "import faster_whisper, edge_tts, gdown, soundfile, numpy; print('CORE_IMPORTS_OK')"
+          python -c "import cv2, shutil, faster_whisper, edge_tts, gdown, soundfile, numpy; assert shutil.which('tesseract'), 'tesseract missing'; print('CORE_AND_OCR_OK', cv2.__version__)"
           if [ "${{ github.event.inputs.use_separator }}" = "1" ]; then
             python -c "import torch, torchaudio, demucs, demucs.pretrained, demucs.apply; print('DEMUCS_OK', torch.__version__)"
           fi
@@ -113,6 +122,12 @@ jobs:
           PYTHONUNBUFFERED: "1"
           INPUT: ${{ github.event.inputs.drive_url }}
           LANGUAGE: ${{ github.event.inputs.target_lang }}
+          SUB_SOURCE: ${{ github.event.inputs.sub_source }}
+          OCR_LANG: "en"
+          OCR_FPS: "4"
+          SUB_CROP_Y_START: "0.74"
+          SUB_CROP_Y_END: "0.98"
+          SUB_CROP_X_MARGIN: "0.03"
           SRC_LANG: ${{ github.event.inputs.src_lang }}
           WHISPER_MODEL: ${{ github.event.inputs.whisper_model }}
           WHISPER_BEAM_SIZE: "5"
@@ -121,7 +136,6 @@ jobs:
           START_PART: ${{ github.event.inputs.start_part }}
           USE_SEPARATOR: ${{ github.event.inputs.use_separator }}
           UPLOAD_TO_YOUTUBE: ${{ github.event.inputs.upload_to_youtube }}
-          USE_INTRO_OUTRO: "0"
           USE_AUTO_DUCKING: "1"
           USE_PITCH_GUARD: "1"
           KEEP_ORIGINAL_SINGING: "1"
@@ -157,4 +171,3 @@ jobs:
             work_dub/output/
             work_dub/failure_report.json
             work_dub/failure_summary.txt
-
