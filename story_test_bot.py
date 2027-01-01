@@ -47,11 +47,15 @@ SRC_LANG = os.environ.get("SRC_LANG", "zh").strip().lower()
 #   "whisper" = transcribe audio with faster-whisper (for videos with NO burned-in subtitles)
 SUB_SOURCE = os.environ.get("SUB_SOURCE", "ocr").strip().lower()
 OCR_LANG = os.environ.get("OCR_LANG", "en").strip().lower()
-OCR_FPS = max(2, min(8, int(os.environ.get("OCR_FPS", "4").strip() or "4")))
-SUB_CROP_Y_START = max(0.50, min(0.90, float(os.environ.get("SUB_CROP_Y_START", "0.74"))))
-SUB_CROP_Y_END = max(0.80, min(1.00, float(os.environ.get("SUB_CROP_Y_END", "0.98"))))
+OCR_FPS = max(2, min(8, int(os.environ.get("OCR_FPS", "5").strip() or "5")))
+OCR_MIN_FRAMES = max(1, min(5, int(os.environ.get("OCR_MIN_FRAMES", "2").strip() or "2")))
+OCR_MAX_GAP_FRAMES = max(0, min(2, int(os.environ.get("OCR_MAX_GAP_FRAMES", "1").strip() or "1")))
+OCR_WORD_MIN_CONF = float(os.environ.get("OCR_WORD_MIN_CONF", "38").strip() or "38")
+OCR_LINE_MIN_CONF = float(os.environ.get("OCR_LINE_MIN_CONF", "48").strip() or "48")
+SUB_CROP_Y_START = max(0.45, min(0.90, float(os.environ.get("SUB_CROP_Y_START", "0.68"))))
+SUB_CROP_Y_END = max(0.80, min(1.00, float(os.environ.get("SUB_CROP_Y_END", "0.97"))))
 SUB_CROP_X_MARGIN = max(0.0, min(0.15, float(os.environ.get("SUB_CROP_X_MARGIN", "0.03"))))
-OCR_MIN_LINES_FOR_5MIN = 15
+OCR_MIN_LINES_FOR_5MIN = 10
 
 _raw_start_part = os.environ.get("START_PART", "1").strip()
 START_PART = max(1, int(_raw_start_part)) if _raw_start_part.isdigit() else 1
@@ -62,8 +66,8 @@ PART_SEC = PART_MINUTES * 60
 
 MAX_ATEMPO = float(os.environ.get("MAX_ATEMPO", "1.45"))
 TTS_CONCURRENCY = max(1, min(6, int(os.environ.get("TTS_CONCURRENCY", "4"))))
-TTS_TIMEOUT_SEC = max(10, min(60, int(os.environ.get("TTS_TIMEOUT_SEC", "20"))))
-TTS_RETRIES = max(1, min(3, int(os.environ.get("TTS_RETRIES", "2"))))
+TTS_TIMEOUT_SEC = max(10, min(60, int(os.environ.get("TTS_TIMEOUT_SEC", "25"))))
+TTS_RETRIES = max(1, min(4, int(os.environ.get("TTS_RETRIES", "3"))))
 CMD_TIMEOUT_SEC = max(120, int(os.environ.get("CMD_TIMEOUT_SEC", "1800")))
 MAX_RUNTIME_MIN = max(30, int(os.environ.get("MAX_RUNTIME_MIN", "325")))
 DEADLINE_TS = RUN_START_TS + MAX_RUNTIME_MIN * 60
@@ -114,15 +118,27 @@ VOICE_CAST = {
         "narrator":     os.environ.get("VOICE_HI_NARRATOR", "hi-IN-MadhurNeural"),
     },
 }
-ROLE_PROSODY = {
-    "male_lead":    ("+0%", "+0Hz"),
-    "male_other":   ("+2%", "-4Hz"),
-    "male_elder":   ("-4%", "-14Hz"),
-    "female_lead":  ("+0%", "+0Hz"),
-    "female_other": ("+2%", "+5Hz"),
-    "female_young": ("+3%", "+14Hz"),
-    "narrator":     ("+0%", "-2Hz"),
+ROLE_PROSODY_BY_LANG = {
+    "en": {
+        "male_lead":    ("+0%", "+0Hz"),
+        "male_other":   ("+2%", "-4Hz"),
+        "male_elder":   ("-4%", "-14Hz"),
+        "female_lead":  ("+0%", "+0Hz"),
+        "female_other": ("+2%", "+5Hz"),
+        "female_young": ("+3%", "+14Hz"),
+        "narrator":     ("+0%", "-2Hz"),
+    },
+    "hi": {
+        "male_lead":    ("+0%", "+0Hz"),
+        "male_other":   ("+3%", "-8Hz"),
+        "male_elder":   ("-6%", "-20Hz"),
+        "female_lead":  ("+0%", "+0Hz"),
+        "female_other": ("+3%", "+10Hz"),
+        "female_young": ("+5%", "+20Hz"),
+        "narrator":     ("-2%", "-4Hz"),
+    },
 }
+ROLE_PROSODY = ROLE_PROSODY_BY_LANG.get(TARGET_LANG, ROLE_PROSODY_BY_LANG["en"])
 VALID_ROLES = set(VOICE_CAST["en"].keys())
 
 _env_gemini_models = os.environ.get("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite").strip()
@@ -146,12 +162,16 @@ TRANSLATION_CACHE = {}
 QA_STATS = {
     "sub_source_used": SUB_SOURCE,
     "ocr_raw_spans": 0,
+    "ocr_single_frame_dropped": 0,
     "ocr_hud_dropped": 0,
+    "ocr_low_conf_dropped": 0,
     "number_mismatches": 0,
     "singing_spans": 0,
     "role_pitch_overrides": 0,
     "loop_dropped": 0,
     "overlap_trimmed": 0,
+    "tts_ok": 0,
+    "tts_failed": 0,
 }
 
 RUN_STATUS = {"stage": "init", "detail": ""}
@@ -167,6 +187,15 @@ INTERJECTION_RE = re.compile(
     re.IGNORECASE,
 )
 MUSIC_NOTE_RE = re.compile(r"[♪♫♬♩]")
+_NO_VOWEL_ALLOWED = {"shh", "hmm", "mmm", "tsk", "tch", "brr", "pst", "mr", "mrs", "ms", "dr", "st", "vs", "jr", "sr"}
+_DANGLING_FRAG_SET = {
+    "in", "of", "at", "to", "an", "as", "by", "on", "or", "the", "and", "for", "with", "from",
+    "a", "i", "la", "le", "de", "en", "el", "un", "th", "re", "ve", "ll", "ts", "nt",
+}
+_VALID_TWO_LETTER = {
+    "no", "go", "oh", "ah", "hi", "ok", "yo", "eh", "uh", "ha", "he", "me", "my",
+    "we", "us", "so", "do", "be", "am", "up", "if", "ow", "hm", "mm", "it", "is",
+}
 
 GLOSSARY_KEYWORDS_ZH = (
     "长老", "宗", "门", "派", "家", "师", "叔", "哥", "姐", "弟", "妹",
@@ -188,9 +217,10 @@ CN_LARGE_NUM_RE = re.compile(r"([零〇一二两三四五六七八九十百千�
 _EN_SCALE = {"k": 1_000, "thousand": 1_000, "m": 1_000_000, "million": 1_000_000, "b": 1_000_000_000, "billion": 1_000_000_000}
 _EN_WORD_NUM = {
     "a": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
-    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15,
-    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
-    "eighty": 80, "ninety": 90,
+    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+    "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
 }
 
 
@@ -203,27 +233,34 @@ def parse_cn_number(s):
     m_dec = re.fullmatch(r"(\d+(?:\.\d+)?)(万|亿)", s)
     if m_dec:
         return float(m_dec.group(1)) * (10_000.0 if m_dec.group(2) == "万" else 100_000_000.0)
-    total = section = num = 0
+    total = section = num = last_unit = 0
     seen = False
-    for ch in s:
+    for i, ch in enumerate(s):
         if ch in _CN_DIGIT:
             num = _CN_DIGIT[ch]
             seen = True
+            # Colloquial shorthand like 五万五 (55,000), 三千二 (3,200), 一亿二 (120,000,000), but NOT 一万零五
+            if i == len(s) - 1 and i > 0 and s[i - 1] not in ("零", "〇") and last_unit >= 1000 and num > 0:
+                total += num * (last_unit // 10)
+                num = 0
         elif ch in _CN_UNIT:
             u = _CN_UNIT[ch]
             if num == 0 and (not seen or ch == "十"):
                 num = 1
             section += num * u
+            last_unit = u
             num = 0
             seen = True
         elif ch == "万":
             section = (section + num) if (section or num) else 1
             total += section * 10_000
+            last_unit = 10_000
             section = num = 0
             seen = True
         elif ch == "亿":
             section = (section + num) if (section or num) else 1
             total += section * 100_000_000
+            last_unit = 100_000_000
             section = num = 0
             seen = True
         else:
@@ -233,25 +270,40 @@ def parse_cn_number(s):
 
 def extract_large_en_numbers(text):
     vals = []
-    t = (text or "").lower().replace(",", "")
+    t = (text or "").lower().replace(",", "").replace("-", " ")
     for m in re.finditer(r"\b(\d+(?:\.\d+)?)\s*(k|m|b|billion|million|thousand)?\b", t):
         v = float(m.group(1))
         mult = _EN_SCALE.get(m.group(2) or "", 1)
         if v * mult >= 1000:
             vals.append(v * mult)
-    for m in re.finditer(
-        r"\b(?:(a|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|"
-        r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\s+)?(hundred\s+)?"
-        r"(thousand|million|billion)\b",
-        t,
-    ):
-        w_num, has_hundred, scale_w = m.group(1), m.group(2), m.group(3)
-        if not w_num and not has_hundred:
-            continue
-        base = _EN_WORD_NUM[w_num] if w_num else 1
-        if has_hundred:
-            base *= 100
-        vals.append(float(base * _EN_SCALE[scale_w]))
+    tokens = re.findall(r"[a-z]+|\d+(?:\.\d+)?", t)
+    i = 0
+    while i < len(tokens):
+        if tokens[i] in _EN_WORD_NUM or tokens[i] in ("hundred", "and"):
+            cur = grp = 0
+            matched_scale = False
+            j = i
+            while j < len(tokens):
+                tok = tokens[j]
+                if tok == "and" and grp > 0:
+                    j += 1
+                    continue
+                if tok in _EN_WORD_NUM:
+                    grp += _EN_WORD_NUM[tok]
+                elif tok == "hundred":
+                    grp = (grp or 1) * 100
+                elif tok in ("thousand", "million", "billion"):
+                    cur += (grp or 1) * _EN_SCALE[tok]
+                    grp = 0
+                    matched_scale = True
+                else:
+                    break
+                j += 1
+            if matched_scale and (cur + grp) >= 1000:
+                vals.append(float(cur + grp))
+            i = max(i + 1, j)
+        else:
+            i += 1
     return vals
 
 
@@ -510,14 +562,28 @@ def clean_ocr_text(raw):
     t = (raw or "").replace("\u2018", "'").replace("\u2019", "'")
     t = t.replace("\u201c", '"').replace("\u201d", '"')
     t = t.replace("\u2014", "—").replace("\u2013", "-")
+    # Fix l / | misread as pronoun "I" BEFORE stripping stray pipe characters
+    t = re.sub(r"(?:(?<=^)|(?<=\s))[l|](?='(?:m|ll|ve|d)\b)", "I", t)
+    t = re.sub(
+        r"(?:(?<=^)|(?<=\s))[l|](?=\s+(?:am|was|will|have|had|can|cannot|could|would|should|"
+        r"don't|didn't|won't|think|know|need|want|must|swear|promise|just|only|never|always|saw|heard|got|went)\b)",
+        "I", t,
+    )
     t = re.sub(r"[|`~^_<>\\]", " ", t)
     t = re.sub(r"\s*([,.!?;:])\s*", r"\1 ", t)
+    # Fix O/o mistaken for 0 inside numeric tokens BEFORE & AFTER rejoining split commas/dots (5O,000 -> 50,000)
+    def _fix_num_tok(m):
+        return m.group(0).replace("O", "0").replace("o", "0")
+    t = re.sub(r"\b(?=[\dOo,.]*\d)[\dOo,.]+\b", _fix_num_tok, t)
+    t = re.sub(r"(?<=\d),\s+(?=\d{3}\b)", ",", t)
+    t = re.sub(r"(?<=\d)\.\s+(?=\d)", ".", t)
+    t = re.sub(r"\b(?=[\dOo,.]*\d)[\dOo,.]+\b", _fix_num_tok, t)
     t = re.sub(r"([,.!?;:])\s+([\"'])", r"\1\2", t)
-    t = re.sub(r"\s+'\s*", "'", t)
+    t = re.sub(r"\s+'\s*(?=(?:m|s|t|re|ve|ll|d|em|til)\b)", "'", t, flags=re.IGNORECASE)
     t = re.sub(r"\b([A-Za-z]+)\s*'\s*(m|s|t|re|ve|ll|d)\b", r"\1'\2", t, flags=re.IGNORECASE)
     t = re.sub(r"\.{2,}", "...", t)
     t = re.sub(r"\s+", " ", t).strip(" -_")
-    t = re.sub(r"^[l|!]\s+(?=[A-Z\"'])", "", t)
+    t = re.sub(r"^[!]\s+(?=[A-Z\"'])", "", t)
     return t.strip()
 
 
@@ -533,7 +599,7 @@ def is_likely_hud_text(txt):
         return False
     alpha_chars = re.findall(r"[A-Za-z]", t)
     digit_chars = re.findall(r"\d", t)
-    if len(alpha_chars) < 2 and not re.fullmatch(r"I[?!.]*", t):
+    if len(alpha_chars) < 2:
         return True
     if digit_chars and len(digit_chars) >= len(alpha_chars):
         return True
@@ -541,55 +607,74 @@ def is_likely_hud_text(txt):
     hud_hits = sum(1 for tok in tokens if re.fullmatch(r"[\d.,/°]+", tok) or HUD_UNIT_RE.fullmatch(tok))
     if tokens and hud_hits / len(tokens) >= 0.5:
         return True
-    if len(alpha_chars) >= 4 and not VOWEL_RE.search(t):
+    alpha_toks = [re.sub(r"[^A-Za-z]", "", tok) for tok in tokens]
+    alpha_toks = [tok for tok in alpha_toks if tok]
+    # Drop spaced single-letter noise like "J A", "X Y", "T H"
+    if len(alpha_toks) >= 2 and all(len(tok) == 1 for tok in alpha_toks):
+        return True
+    # Drop consonant-only junk including 3-letter noise like "HTS", "BTR", "GRD"
+    if len(alpha_chars) >= 3 and not VOWEL_RE.search(t):
+        if len(alpha_toks) != 1 or alpha_toks[0].lower() not in _NO_VOWEL_ALLOWED:
+            return True
+    # Drop dangling isolated preposition/article fragments like "In.", "Of.", "The."
+    if len(alpha_toks) == 1 and alpha_toks[0].lower() in _DANGLING_FRAG_SET and not t.endswith(("?", "!")):
+        return True
+    # Drop unknown stray 2-letter garbage like "Ht", "fL", "xT"
+    if len(alpha_toks) == 1 and len(alpha_chars) == 2 and alpha_toks[0].lower() not in _VALID_TWO_LETTER and not t.endswith(("?", "!")):
         return True
     return False
 
 
 def build_subtitle_mask(bgr_crop):
-    """Isolate crisp white subtitle text bordered by dark outline/shadow.
-    Rejects bright walls, golden floor glares, white fur/clothes, and edge watermarks.
+    """Isolate white/off-white OR yellow/gold subtitles bordered by dark outline/shadow.
+    Groups boxes by horizontal row so top-of-crop chest glare never merges with bottom subtitles.
+    Returns (clean_mask, nz, (tight_mask, tight_gray), est_lines).
     """
     h, w = bgr_crop.shape[:2]
     b, g, r = cv2.split(bgr_crop)
     max_c = np.maximum(np.maximum(b, g), r)
     min_c = np.minimum(np.minimum(b, g), r)
-    white_core = ((min_c >= 180) & ((max_c - min_c) <= 65)).astype(np.uint8) * 255
+    white_core = (min_c >= 165) & ((max_c - min_c) <= 72)
+    yellow_core = (r >= 175) & (g >= 145) & (b <= 140) & ((r.astype(np.int16) - b.astype(np.int16)) >= 55)
+    text_core = ((white_core | yellow_core).astype(np.uint8)) * 255
 
-    min_px = max(80, int(w * h * 0.0005))
-    if int(cv2.countNonZero(white_core)) < min_px:
-        return None, 0
+    min_px = max(45, int(w * h * 0.00025))
+    if int(cv2.countNonZero(text_core)) < min_px:
+        return None, 0, None, 1
 
-    dark_outline = (max_c <= 95).astype(np.uint8) * 255
-    k_rad = max(3, int(round(h * 0.025)))
+    dark_outline = (max_c <= 115).astype(np.uint8) * 255
+    k_rad = max(3, int(round(h * 0.030)))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k_rad + 1, 2 * k_rad + 1))
     near_dark = cv2.dilate(dark_outline, kernel)
-    bordered = cv2.bitwise_and(white_core, near_dark)
+    bordered = cv2.bitwise_and(text_core, near_dark)
 
     if int(cv2.countNonZero(bordered)) < min_px:
-        return None, 0
+        return None, 0, None, 1
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(bordered, connectivity=8)
     valid_boxes = []
-    min_ch_h = max(7, int(h * 0.055))
-    max_ch_h = int(h * 0.42)
-    max_ch_w = int(w * 0.20)
+    min_ch_h = max(7, int(h * 0.048))
+    max_ch_h = int(h * 0.40)
+    max_ch_w = int(w * 0.22)
     for i in range(1, num_labels):
         x, y, bw, bh, area = stats[i]
-        if area < 10 or bh < min_ch_h or bh > max_ch_h or bw > max_ch_w:
+        if area < 7 or bh < min_ch_h or bh > max_ch_h or bw > max_ch_w:
             continue
-        if area / float(max(1, bw * bh)) > 0.88:
+        if area / float(max(1, bw * bh)) > 0.92:
             continue
-        valid_boxes.append((x, y, x + bw, y + bh))
+        valid_boxes.append((x, y, x + bw, y + bh, bh, area))
 
-    if len(valid_boxes) < 2:
-        return None, 0
+    if not valid_boxes:
+        return None, 0, None, 1
+    if len(valid_boxes) == 1:
+        x0, y0, x1, y1, bh, area = valid_boxes[0]
+        if (x1 - x0) < int(1.8 * bh) or area < 100:
+            return None, 0, None, 1
 
-    # Keep horizontal clusters overlapping central 60% (drops corner watermarks / edge glare)
     valid_boxes.sort(key=lambda bx: bx[0])
     clusters = [[valid_boxes[0]]]
     for bx in valid_boxes[1:]:
-        if bx[0] - clusters[-1][-1][2] <= w * 0.16:
+        if bx[0] - clusters[-1][-1][2] <= w * 0.14:
             clusters[-1].append(bx)
         else:
             clusters.append([bx])
@@ -597,15 +682,51 @@ def build_subtitle_mask(bgr_crop):
     center_boxes = []
     for cl in clusters:
         cx0, cx1 = min(bx[0] for bx in cl), max(bx[2] for bx in cl)
-        if cx1 >= w * 0.20 and cx0 <= w * 0.80:
+        if cx1 >= w * 0.18 and cx0 <= w * 0.82:
             center_boxes.extend(cl)
-    if len(center_boxes) < 2:
-        return None, 0
+    if not center_boxes:
+        return None, 0, None, 1
 
-    y0 = max(0, min(bx[1] for bx in center_boxes) - 8)
-    y1 = min(h, max(bx[3] for bx in center_boxes) + 8)
-    x0 = max(0, min(bx[0] for bx in center_boxes) - 20)
-    x1 = min(w, max(bx[2] for bx in center_boxes) + 20)
+    # Row grouping prevents bright objects near the top edge from polluting the subtitle crop
+    center_boxes.sort(key=lambda bx: (bx[1] + bx[3]) * 0.5)
+    rows = []
+    for bx in center_boxes:
+        cy = (bx[1] + bx[3]) * 0.5
+        bh = bx[4]
+        placed = False
+        for row in rows:
+            if abs(cy - row["cy"]) <= max(row["bh"], bh) * 0.55:
+                row["boxes"].append(bx)
+                row["cy"] = sum((z[1] + z[3]) * 0.5 for z in row["boxes"]) / len(row["boxes"])
+                row["y0"] = min(row["y0"], bx[1])
+                row["y1"] = max(row["y1"], bx[3])
+                row["bh"] = float(np.median([z[4] for z in row["boxes"]]))
+                row["area"] += bx[5]
+                placed = True
+                break
+        if not placed:
+            rows.append({"boxes": [bx], "cy": cy, "y0": bx[1], "y1": bx[3], "bh": float(bh), "area": bx[5]})
+
+    strong_rows = [r_ for r_ in rows if len(r_["boxes"]) >= 2 or r_["area"] >= 100]
+    if not strong_rows:
+        return None, 0, None, 1
+    strong_rows.sort(key=lambda r_: r_["y1"], reverse=True)
+    main_row = strong_rows[0]
+    kept_rows = [main_row]
+    for cand_r in strong_rows[1:]:
+        v_gap = main_row["y0"] - cand_r["y1"]
+        if -main_row["bh"] * 0.30 <= v_gap <= main_row["bh"] * 1.35:
+            mc0, mc1 = min(b_[0] for b_ in main_row["boxes"]), max(b_[2] for b_ in main_row["boxes"])
+            cc0, cc1 = min(b_[0] for b_ in cand_r["boxes"]), max(b_[2] for b_ in cand_r["boxes"])
+            if cc1 >= mc0 - w * 0.15 and cc0 <= mc1 + w * 0.15:
+                kept_rows.append(cand_r)
+                break
+
+    kept_boxes = [bx for r_ in kept_rows for bx in r_["boxes"]]
+    y0 = max(0, min(bx[1] for bx in kept_boxes) - 8)
+    y1 = min(h, max(bx[3] for bx in kept_boxes) + 8)
+    x0 = max(0, min(bx[0] for bx in kept_boxes) - 18)
+    x1 = min(w, max(bx[2] for bx in kept_boxes) + 18)
 
     keep_lut = np.zeros(num_labels, dtype=np.uint8)
     for i in range(1, num_labels):
@@ -617,8 +738,15 @@ def build_subtitle_mask(bgr_crop):
     clean = keep_lut[labels]
     nz = int(cv2.countNonZero(clean))
     if nz < min_px:
-        return None, 0
-    return clean, nz
+        return None, 0, None, 1
+
+    tight_mask = clean[y0:y1, x0:x1].copy()
+    yc_tight = yellow_core[y0:y1, x0:x1]
+    if int(np.count_nonzero(yc_tight)) > nz * 0.35:
+        tight_gray = np.maximum(r[y0:y1, x0:x1], g[y0:y1, x0:x1]).copy()
+    else:
+        tight_gray = cv2.cvtColor(bgr_crop[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    return clean, nz, (tight_mask, tight_gray), len(kept_rows)
 
 
 def _mask_iou(small_a, small_b):
@@ -627,65 +755,108 @@ def _mask_iou(small_a, small_b):
     return (inter / float(union)) if union > 0 else 0.0
 
 
-def _tesseract_one_mask(args):
-    idx, start_t, end_t, mask_u8, ocr_dir, tess_lang = args
-    ys, xs = np.where(mask_u8 > 0)
-    if len(xs) == 0 or len(ys) == 0:
-        return None
-    mh, mw = mask_u8.shape[:2]
-    y0, y1 = max(0, int(ys.min()) - 6), min(mh, int(ys.max()) + 7)
-    x0, x1 = max(0, int(xs.min()) - 10), min(mw, int(xs.max()) + 11)
-    tight = mask_u8[y0:y1, x0:x1]
+def _prep_gray_for_ocr(tight_mask, tight_gray):
+    """Build anti-aliased dark-text-on-white image so thin letters (c, r, e, n in 'Prince') stay intact."""
+    dil = cv2.dilate(tight_mask, np.ones((3, 3), np.uint8), iterations=1)
+    inv_gray = (255 - tight_gray).astype(np.float32)
+    out_img = np.full_like(tight_gray, 255, dtype=np.uint8)
+    fg_vals = inv_gray[tight_mask > 0]
+    if len(fg_vals) > 0:
+        fg_lo = float(np.percentile(fg_vals, 10))
+        bg_hi = float(np.percentile(inv_gray[dil > 0], 95))
+        denom = max(30.0, bg_hi - fg_lo)
+        stretched = np.clip((inv_gray - fg_lo) / denom * 225.0, 0, 255).astype(np.uint8)
+        out_img[dil > 0] = stretched[dil > 0]
+    else:
+        out_img = 255 - tight_mask
+    if out_img.shape[0] < 110:
+        scale = 2.5 if out_img.shape[0] < 55 else 1.8
+        out_img = cv2.resize(out_img, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    return cv2.copyMakeBorder(out_img, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
 
-    inv = 255 - tight
+
+def _prep_bin_for_ocr(tight_mask):
+    inv = 255 - tight_mask
     if inv.shape[0] < 130:
         scale = 2.0 if inv.shape[0] < 70 else 1.5
         inv = cv2.resize(inv, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         _, inv = cv2.threshold(inv, 165, 255, cv2.THRESH_BINARY)
-    padded = cv2.copyMakeBorder(inv, 18, 18, 18, 18, cv2.BORDER_CONSTANT, value=255)
+    return cv2.copyMakeBorder(inv, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
 
-    img_path = os.path.join(ocr_dir, f"sub_{idx:05d}.png")
+
+def _run_tesseract_tsv(img_path, tess_lang, psm):
+    res = subprocess.run(
+        ["tesseract", img_path, "stdout", "-l", tess_lang, "--oem", "1", "--psm", str(psm), "tsv"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=12,
+    )
+    if res.returncode != 0 or not res.stdout:
+        return "", 0.0, 0
+    words, confs = [], []
+    for ln in res.stdout.splitlines()[1:]:
+        cols = ln.split("\t")
+        if len(cols) < 12 or cols[0] != "5":
+            continue
+        txt_tok = cols[11].strip()
+        if not txt_tok:
+            continue
+        try:
+            conf = float(cols[10])
+        except Exception:
+            conf = -1.0
+        if conf < OCR_WORD_MIN_CONF:
+            continue
+        if len(txt_tok) == 1 and txt_tok in "|~^_`\\®©¢":
+            continue
+        words.append(txt_tok)
+        confs.append(conf)
+    if not words:
+        return "", 0.0, 0
+    avg_conf = sum(confs) / float(len(confs))
+    cleaned = clean_ocr_text(" ".join(words))
+    return cleaned, avg_conf, len(words)
+
+
+def _tesseract_one_mask(args):
+    idx, start_t, end_t, gray_pack, n_lines, ocr_dir, tess_lang = args
+    tight_mask, tight_gray = gray_pack
+    if tight_mask is None or tight_mask.size == 0 or int(np.count_nonzero(tight_mask)) == 0:
+        return None
+
+    gray_path = os.path.join(ocr_dir, f"sub_{idx:05d}_g.png")
+    bin_path = os.path.join(ocr_dir, f"sub_{idx:05d}_b.png")
+    psm_main = "7" if n_lines == 1 else "6"
+    psm_alt = "6" if psm_main == "7" else "7"
+    candidates = []
+
     try:
-        cv2.imwrite(img_path, padded)
-        res = subprocess.run(
-            ["tesseract", img_path, "stdout", "-l", tess_lang, "--oem", "1", "--psm", "6", "tsv"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=12,
-        )
-        if res.returncode != 0 or not res.stdout:
-            return None
+        cv2.imwrite(gray_path, _prep_gray_for_ocr(tight_mask, tight_gray))
+        c1, cf1, wc1 = _run_tesseract_tsv(gray_path, tess_lang, psm_main)
+        if c1:
+            candidates.append((cf1 + min(wc1, 6) * 2.0, c1, cf1))
+        if not c1 or cf1 < 68.0:
+            c2, cf2, wc2 = _run_tesseract_tsv(gray_path, tess_lang, psm_alt)
+            if c2:
+                candidates.append((cf2 + min(wc2, 6) * 2.0, c2, cf2))
+        if not candidates or max(x[2] for x in candidates) < 62.0:
+            cv2.imwrite(bin_path, _prep_bin_for_ocr(tight_mask))
+            c3, cf3, wc3 = _run_tesseract_tsv(bin_path, tess_lang, psm_main)
+            if c3:
+                candidates.append((cf3 + min(wc3, 6) * 2.0, c3, cf3))
 
-        words, confs = [], []
-        for ln in res.stdout.splitlines()[1:]:
-            cols = ln.split("\t")
-            if len(cols) < 12 or cols[0] != "5":
-                continue
-            txt_tok = cols[11].strip()
-            if not txt_tok:
-                continue
-            try:
-                conf = float(cols[10])
-            except Exception:
-                conf = -1.0
-            if conf < 28:
-                continue
-            if len(txt_tok) == 1 and txt_tok in "|~^_`\\®©¢":
-                continue
-            words.append(txt_tok)
-            confs.append(conf)
+        if not candidates:
+            return None
+        non_hud = [x for x in candidates if not is_likely_hud_text(x[1])]
+        _best_score, cleaned, avg_conf = max(non_hud if non_hud else candidates, key=lambda x: x[0])
 
-        if not words:
-            return None
-        avg_conf = sum(confs) / float(len(confs))
-        cleaned = clean_ocr_text(" ".join(words))
-        if not cleaned or (avg_conf < 42 and len(cleaned) < 12):
-            return None
         if is_likely_hud_text(cleaned):
             return {"dropped_hud": True, "text": cleaned}
+        if avg_conf < OCR_LINE_MIN_CONF or (avg_conf < 62.0 and len(cleaned) <= 5):
+            return {"dropped_low_conf": True, "text": cleaned}
         return {
             "start": round(float(start_t), 3),
             "end": round(float(end_t), 3),
@@ -695,11 +866,12 @@ def _tesseract_one_mask(args):
     except Exception:
         return None
     finally:
-        if os.path.exists(img_path):
-            try:
-                os.remove(img_path)
-            except OSError:
-                pass
+        for p in (gray_path, bin_path):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
 
 def merge_similar_ocr_spans(spans, max_gap=0.65):
@@ -747,7 +919,7 @@ def ocr_extract_subtitles(part_mp4, part_dir, total_dur):
     tess_lang = "eng"
 
     print(
-        f"[OCR] Scanning burned-in subtitles at {OCR_FPS} fps "
+        f"[OCR] Scanning burned-in subtitles at {OCR_FPS} fps (min_frames={OCR_MIN_FRAMES}, gap_bridge={OCR_MAX_GAP_FRAMES}) "
         f"(video={vid_w}x{vid_h}, crop={crop_w}x{crop_h}+{crop_x}+{crop_y})..."
     )
 
@@ -759,12 +931,19 @@ def ocr_extract_subtitles(part_mp4, part_dir, total_dur):
     spans_to_ocr = []
     cur_span = None
     frame_idx = 0
+    single_frame_dropped = 0
     next_log_t = 300.0
     total_min = max(0.1, total_dur / 60.0)
 
     def _close_span(sp):
-        if sp is not None and (sp["end"] - sp["start"]) >= 0.24 and sp["best_mask"] is not None:
-            spans_to_ocr.append((sp["start"], sp["end"], sp["best_mask"]))
+        nonlocal single_frame_dropped
+        if sp is None:
+            return
+        if sp["frames"] < OCR_MIN_FRAMES:
+            single_frame_dropped += 1
+            return
+        if (sp["end"] - sp["start"]) >= 0.24 and sp["best_pack"] is not None:
+            spans_to_ocr.append((sp["start"], sp["end"], sp["best_pack"], sp["best_lines"]))
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
@@ -784,24 +963,37 @@ def ocr_extract_subtitles(part_mp4, part_dir, total_dur):
                 next_log_t = ts + 300.0
 
             frame = np.frombuffer(raw, dtype=np.uint8).reshape((crop_h, crop_w, 3))
-            mask, nz = build_subtitle_mask(frame)
+            mask, nz, gray_pack, n_lines = build_subtitle_mask(frame)
             if mask is None:
                 if cur_span is not None:
-                    _close_span(cur_span)
-                    cur_span = None
+                    cur_span["gap_miss"] += 1
+                    if cur_span["gap_miss"] > OCR_MAX_GAP_FRAMES:
+                        _close_span(cur_span)
+                        cur_span = None
                 continue
 
             small = cv2.resize(mask, (160, 36), interpolation=cv2.INTER_NEAREST) > 0
             if cur_span is None:
-                cur_span = {"start": ts, "end": ts + frame_dt, "small": small, "best_nz": nz, "best_mask": mask}
-            elif _mask_iou(cur_span["small"], small) >= 0.70:
+                cur_span = {
+                    "start": ts, "end": ts + frame_dt, "small": small,
+                    "first_nz": nz, "best_nz": nz, "best_pack": gray_pack,
+                    "best_lines": n_lines, "frames": 1, "gap_miss": 0,
+                }
+            elif _mask_iou(cur_span["small"], small) >= 0.62:
                 cur_span["end"] = ts + frame_dt
-                if nz > cur_span["best_nz"]:
+                cur_span["frames"] += 1
+                cur_span["gap_miss"] = 0
+                if nz > cur_span["best_nz"] and nz <= cur_span["first_nz"] * 1.65:
                     cur_span["best_nz"] = nz
-                    cur_span["best_mask"] = mask
+                    cur_span["best_pack"] = gray_pack
+                    cur_span["best_lines"] = n_lines
             else:
                 _close_span(cur_span)
-                cur_span = {"start": ts, "end": ts + frame_dt, "small": small, "best_nz": nz, "best_mask": mask}
+                cur_span = {
+                    "start": ts, "end": ts + frame_dt, "small": small,
+                    "first_nz": nz, "best_nz": nz, "best_pack": gray_pack,
+                    "best_lines": n_lines, "frames": 1, "gap_miss": 0,
+                }
     finally:
         if proc.stdout:
             proc.stdout.close()
@@ -815,16 +1007,20 @@ def ocr_extract_subtitles(part_mp4, part_dir, total_dur):
 
     _close_span(cur_span)
     QA_STATS["ocr_raw_spans"] = len(spans_to_ocr)
-    print(f"[OCR] Detected {len(spans_to_ocr)} unique subtitle box(es) across {frame_idx} frames. Running Tesseract...")
+    QA_STATS["ocr_single_frame_dropped"] = single_frame_dropped
+    print(
+        f"[OCR] Detected {len(spans_to_ocr)} multi-frame subtitle box(es) across {frame_idx} frames "
+        f"(single-frame flashes dropped={single_frame_dropped}). Running Tesseract..."
+    )
     if not spans_to_ocr:
         return []
 
     ocr_dir = os.path.join(part_dir, "ocr_tmp")
     os.makedirs(ocr_dir, exist_ok=True)
     workers = max(2, os.cpu_count() or 2)
-    tasks = [(i, st, en, msk, ocr_dir, tess_lang) for i, (st, en, msk) in enumerate(spans_to_ocr)]
+    tasks = [(i, st, en, gpk, nl, ocr_dir, tess_lang) for i, (st, en, gpk, nl) in enumerate(spans_to_ocr)]
     raw_results = []
-    hud_dropped = 0
+    hud_dropped = low_conf_dropped = 0
     try:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             for item in ex.map(_tesseract_one_mask, tasks):
@@ -833,15 +1029,20 @@ def ocr_extract_subtitles(part_mp4, part_dir, total_dur):
                 if item.get("dropped_hud"):
                     hud_dropped += 1
                     continue
+                if item.get("dropped_low_conf"):
+                    low_conf_dropped += 1
+                    continue
                 raw_results.append(item)
     finally:
         shutil.rmtree(ocr_dir, ignore_errors=True)
 
     QA_STATS["ocr_hud_dropped"] = hud_dropped
+    QA_STATS["ocr_low_conf_dropped"] = low_conf_dropped
     merged = merge_similar_ocr_spans(raw_results)
     print(
         f"[OCR OK] {len(merged)} clean subtitle lines "
-        f"(raw boxes={len(spans_to_ocr)}, HUD/noise dropped={hud_dropped}, merged from {len(raw_results)})."
+        f"(boxes={len(spans_to_ocr)}, HUD dropped={hud_dropped}, low-conf dropped={low_conf_dropped}, "
+        f"merged from {len(raw_results)})."
     )
     return merged
 
@@ -1064,7 +1265,7 @@ def reconcile_role_with_pitch(role, f0, f0_iqr=None, f0_cnt=0):
     if not USE_PITCH_GUARD or f0 is None or f0_cnt < 8 or f0_iqr is None:
         return role_clean
     # Only override AI gender on steady unambiguous voices (never angry shouting swings!)
-    if role_clean.startswith("male") and f0 >= 255.0 and f0_iqr <= 35.0:
+    if role_clean.startswith("male") and f0 >= 230.0 and f0_iqr <= 30.0:
         QA_STATS["role_pitch_overrides"] += 1
         return "female_other" if role_clean == "male_other" else "female_lead"
     if role_clean.startswith("female") and 75.0 <= f0 <= 135.0 and f0_iqr <= 25.0:
@@ -1073,7 +1274,7 @@ def reconcile_role_with_pitch(role, f0, f0_iqr=None, f0_cnt=0):
     return role_clean
 
 
-# ================= STRICT SINGING VERIFICATION (ZERO CHINESE DIALOGUE LEAK!) =================
+# ================= STRICT SINGING VERIFICATION (ZERO DIALOGUE MUTE!) =================
 def collect_verified_singing_spans(segments):
     if not KEEP_ORIGINAL_SINGING:
         return [], set()
@@ -1096,7 +1297,8 @@ def collect_verified_singing_spans(segments):
     for cl in clusters:
         has_note = any(MUSIC_NOTE_RE.search(segments[i].get("src_text", "")) for i in cl)
         span_dur = segments[cl[-1]]["end"] - segments[cl[0]]["start"]
-        if len(cl) >= 2 or has_note or span_dur >= 5.0:
+        # Never mute a single 5s dialogue line just because AI guessed is_singing=true
+        if has_note or len(cl) >= 3 or (len(cl) >= 2 and span_dur >= 6.0):
             spans.append((max(0.0, segments[cl[0]]["start"] - 0.30), segments[cl[-1]]["end"] + 0.30))
             kept_indices.update(cl)
     return spans, kept_indices
@@ -1475,7 +1677,7 @@ def build_story_glossary(segments, text_is_english=False):
     if text_is_english:
         prompt = f"""
 Analyze this English subtitle transcript and return a concise character voice glossary.
-1. "characters": every recurring character name/title as written (e.g. "Lin Feng": "Lin Feng", "Young Master Li": "Young Master Li").
+1. "characters": every recurring character name/title with ONE exact fixed spelling (e.g. "Lin Feng": "Lin Feng", "Prince Zhenbei": "Prince Zhenbei").
 2. "character_roles": voice role from: male_lead, male_other, male_elder, female_lead, female_other, female_young, narrator.
    Use story cues (Prince/Lord/General/Young Master -> male, Princess/Empress/Cousin/Miss -> female, Old/Elder -> elder).
 3. "terms": recurring kingdom/sect/clan names.
@@ -1554,6 +1756,7 @@ def cleanup_and_tag_ocr_segments(segments, glossary, batch_size=35, checkpoint_p
         set_status("ocr_tag", f"{start_idx}/{total} lines")
 
         mapping, provider_used = {}, "ocr_raw"
+        min_full_hits = max(1, int(len(batch) * 0.6))
         if any_ai_ready():
             items = [{"id": i, "pitch_hint": s.get("pitch_hint", "unknown"), "text": s["src_text"]} for i, s in enumerate(batch)]
             ctx_lines = "\n".join(f"- [{c.get('role', '?')}] {c['text']}" for c in out[-5:]) or "(start of video)"
@@ -1561,12 +1764,13 @@ def cleanup_and_tag_ocr_segments(segments, glossary, batch_size=35, checkpoint_p
 You are preparing HARDCODED ENGLISH SUBTITLES from a Chinese 3D drama/donghua for multi-voice English TTS dubbing.
 Rules (OBEY STRICTLY):
 1. KEEP THE EXACT ENGLISH WORDING AND MEANING of each subtitle! DO NOT rewrite, summarize, paraphrase, or add/invent words.
-2. ONLY fix tiny OCR typos (e.g. 'I' vs 'l', broken apostrophes/spaces, stray noise chars like '|' or '_').
-3. Set "skip": true ONLY for non-dialogue clutter (car speedometer numbers, road signs, watermarks, gibberish) or accidental duplicate fragments.
-4. Assign "role" using story context, locked character roles, dialogue cues, AND "pitch_hint":
+2. Fix OCR typos ONLY: missing/broken letters inside words (e.g. 'prin e' -> 'Prince', 'l am' -> 'I am'), split numbers ('50, 000' -> '50,000'), broken apostrophes, stray chars.
+3. Keep recurring character/place names EXACTLY identical to the Locked Story Glossary (no spelling drift!).
+4. Set "skip": true ONLY for non-dialogue clutter (car speedometers, road signs, watermarks, random noise fragments like 'In.', 'J A', 'HTS') or duplicate fragments. Never skip real dialogue!
+5. Assign "role" using story context, locked character roles, dialogue cues, AND "pitch_hint":
    male_lead, male_other, male_elder, female_lead, female_other, female_young, narrator.
-   IMPORTANT: If pitch_hint says "ambiguous (shout/noisy)", trust story context instead of pitch! Keep character genders consistent.
-5. Set "is_singing": true ONLY for actual song lyrics sung to music (NOT normal dialogue, shouts, or exclamations).
+   IMPORTANT: If pitch_hint says "ambiguous (shout/noisy)", trust story context instead of pitch! Keep each character's voice consistent across turns.
+6. Set "is_singing": true ONLY for actual song lyrics sung to music (NOT normal dialogue, shouts, or exclamations).
 
 Locked Story Glossary:
 {format_glossary_block(glossary, [s['src_text'] for s in batch])}
@@ -1585,15 +1789,21 @@ Return STRICT JSON array ONLY with EXACT matching "id":
                 if not raw:
                     continue
                 parsed = _parse_json_id_map(raw)
-                if parsed:
+                if not parsed:
+                    continue
+                if len(parsed) > len(mapping):
                     mapping, provider_used = parsed, name
+                if len(parsed) >= min_full_hits:
                     print(f"[OCR Tag OK] {name} ({len(parsed)}/{len(batch)} lines)")
                     break
+                print(f"[OCR Tag Partial] {name} returned only {len(parsed)}/{len(batch)} lines; trying next provider...")
 
         for local_i, seg in enumerate(batch):
             src = seg["src_text"]
             ai_row = mapping.get(local_i) if isinstance(mapping.get(local_i), dict) else None
-            if ai_row and ai_row.get("skip"):
+            # Anti-missing-voice guard: never drop a clear high-confidence 3+ word dialogue line
+            high_conf_real = float(seg.get("ocr_conf") or 0.0) >= 78.0 and len(src.split()) >= 3 and not is_likely_hud_text(src)
+            if ai_row and ai_row.get("skip") and not high_conf_real:
                 hud_skipped += 1
                 continue
 
@@ -1608,6 +1818,10 @@ Return STRICT JSON array ONLY with EXACT matching "id":
             else:
                 final_txt, src_tag = src, "ocr_raw"
                 raw_kept += 1
+
+            if is_likely_hud_text(final_txt):
+                hud_skipped += 1
+                continue
 
             final_role = reconcile_role_with_pitch(
                 ai_row.get("role", "") if ai_row else "",
@@ -1625,7 +1839,7 @@ Return STRICT JSON array ONLY with EXACT matching "id":
             with open(checkpoint_path, "w", encoding="utf-8") as f:
                 json.dump(out, f, ensure_ascii=False, indent=2)
 
-    print(f"[OCR Tag Summary] {len(out)} lines ready (AI: {ai_ok}, Verbatim OCR fallback: {raw_kept}, HUD/dup skipped: {hud_skipped}).")
+    print(f"[OCR Tag Summary] {len(out)} lines ready (AI: {ai_ok}, Verbatim OCR fallback: {raw_kept}, HUD/noise skipped: {hud_skipped}).")
     return out
 
 
@@ -1635,7 +1849,7 @@ def get_translation_rules(text_is_english=False):
         if text_is_english:
             return (
                 "1. Translate the English subtitle into simple, natural everyday spoken Hindi (NOT heavy Sanskritized Hindi).\n"
-                "2. Keep character names and titles consistent with the glossary.\n"
+                "2. Keep character names and titles strictly consistent with the glossary.\n"
                 "3. Preserve exact numbers, meanings, and pronouns. Never repeat a previous line's translation.\n"
                 "4. OBEY max_words strictly so every dubbed line fits cleanly inside its scene."
             )
@@ -1648,7 +1862,7 @@ def get_translation_rules(text_is_english=False):
         )
     return (
         "1. Use short, natural, punchy spoken English suitable for drama/donghua dubbing.\n"
-        "2. Keep Chinese currency as 'yuan'. Convert numbers accurately: 一万=10,000, 十万=100,000, 五百万=5 million, 两=taels.\n"
+        "2. Keep Chinese currency as 'yuan'. Convert numbers accurately: 一万=10,000, 五万=50,000, 十万=100,000, 五百万=5 million, 两=taels.\n"
         "3. Keep ALL character names, elder titles, and sect/family names strictly locked to the glossary.\n"
         "4. Translate exact meaning (铁骑='iron cavalry', 内门='Inner Sect', 丹房='Alchemy Hall', 化名='alias').\n"
         "5. Never repeat a previous line's translation for a different source line.\n"
@@ -1877,12 +2091,18 @@ Input JSON:
 Return STRICT JSON array ONLY:
 [{{"id": 0, "text": "Short natural line", "role": "male_lead", "is_singing": false}}]
 """
+    best_map, best_provider = {}, "none"
+    min_full_hits = max(1, int(len(batch_segments) * 0.6))
     for name, fn in _get_ai_providers(prompt, timeout=AI_TIMEOUT_SEC):
         raw = fn()
         if raw and (mapping := _parse_json_id_map(raw)):
-            print(f"[Translate OK] {name} ({len(mapping)}/{len(batch_segments)} lines)")
-            return mapping, name
-    return {}, "none"
+            if len(mapping) > len(best_map):
+                best_map, best_provider = mapping, name
+            if len(mapping) >= min_full_hits:
+                print(f"[Translate OK] {name} ({len(mapping)}/{len(batch_segments)} lines)")
+                return mapping, name
+            print(f"[Translate Partial] {name} returned only {len(mapping)}/{len(batch_segments)} lines; trying next provider...")
+    return best_map, best_provider
 
 
 def translate_all_segments(segments, glossary, text_is_english=False, batch_size=TRANSLATE_BATCH_SIZE, checkpoint_path=None):
@@ -1938,7 +2158,6 @@ def translate_all_segments(segments, glossary, text_is_english=False, batch_size
             next_src = segments[start_idx + local_i + 1]["src_text"] if (start_idx + local_i + 1) < total else ""
             dur = max(0.4, float(seg["end"]) - float(seg["start"]))
 
-            # Resolve cache/AI/backup FIRST, then run post-cache loop guard!
             cand, cand_source = "", provider_used
             if src in TRANSLATION_CACHE and not has_cjk(TRANSLATION_CACHE[src]):
                 cand = enforce_translation_rules(src, TRANSLATION_CACHE[src])
@@ -1955,7 +2174,12 @@ def translate_all_segments(segments, glossary, text_is_english=False, batch_size
             norm_cand = _norm_text(cand)
             num_err = check_number_consistency(src, cand) if (cand and not has_cjk(cand)) else ""
             is_bad = (not cand) or has_cjk(cand) or bool(num_err)
-            if cand_source == "cache" and len(norm_cand) > 8 and recent_out_norms.count(norm_cand) >= 2:
+            if (
+                cand_source == "cache"
+                and len(norm_cand) > 8
+                and _norm_text(src) != _norm_text(prev_src)
+                and recent_out_norms.count(norm_cand) >= 3
+            ):
                 loop_dropped += 1
                 QA_STATS["loop_dropped"] += 1
                 continue
@@ -1963,7 +2187,7 @@ def translate_all_segments(segments, glossary, text_is_english=False, batch_size
             is_dup = (
                 not is_bad and len(norm_cand) > 8
                 and _norm_text(src) != _norm_text(prev_src)
-                and (norm_cand == _norm_text(prev_out) or recent_out_norms.count(norm_cand) >= 2)
+                and (norm_cand == _norm_text(prev_out) or recent_out_norms.count(norm_cand) >= 3)
             )
             if not is_bad and not is_dup:
                 TRANSLATION_CACHE[src] = cand
@@ -2052,7 +2276,7 @@ def translate_all_segments(segments, glossary, text_is_english=False, batch_size
     return translated
 
 
-# ================= WHISPER FALLBACK (WITH LOOP GUARD) =================
+# ================= WHISPER FALLBACK (WITH LOOP & NOISE GUARD) =================
 def split_long_segment(seg, max_dur=9.0):
     dur, txt = float(seg["end"]) - float(seg["start"]), (seg.get("src_text") or "").strip()
     if dur <= max_dur or len(txt) < 12:
@@ -2192,10 +2416,19 @@ def transcribe_with_whisper(audio_wav, total_dur, is_isolated_vocals=False):
         raw_txt = (getattr(seg, "text", "") or "").strip()
         if not raw_txt:
             continue
-        if float(getattr(seg, "no_speech_prob", 0.0)) > 0.70 and float(getattr(seg, "avg_logprob", 0.0)) < -0.95:
+        seg_dur = float(seg.end) - float(seg.start)
+        no_sp = float(getattr(seg, "no_speech_prob", 0.0))
+        avg_lp = float(getattr(seg, "avg_logprob", 0.0))
+        if no_sp > 0.70 and avg_lp < -0.95:
             dropped_hallucinations += 1
             continue
-        if PURE_NUM_RE.match(raw_txt) and (float(seg.end) - float(seg.start)) < 1.2 and float(getattr(seg, "avg_logprob", 0.0)) < -0.5:
+        if avg_lp < -1.1 and seg_dur < 0.7 and len(raw_txt) <= 4:
+            dropped_hallucinations += 1
+            continue
+        if PURE_NUM_RE.match(raw_txt) and seg_dur < 1.2 and avg_lp < -0.5:
+            dropped_hallucinations += 1
+            continue
+        if not has_cjk(raw_txt) and is_likely_hud_text(raw_txt):
             dropped_hallucinations += 1
             continue
         for p in refine_segment_from_words(seg):
@@ -2231,9 +2464,11 @@ def write_qa_report(translated_segs, glossary, singing_spans, out_path):
         f.write(
             f"=== QA REPORT ({TARGET_LANG.upper()}) | SubSource={QA_STATS['sub_source_used']} | "
             f"Lines={len(translated_segs)} | OCRRaw={QA_STATS['ocr_raw_spans']} | "
-            f"HUDDropped={QA_STATS['ocr_hud_dropped']} | SingingSpans={len(singing_spans)} | "
-            f"LoopsDropped={QA_STATS['loop_dropped']} | PitchOverrides={QA_STATS['role_pitch_overrides']} | "
-            f"OverlapTrimmed={QA_STATS['overlap_trimmed']} ===\n"
+            f"SingleFrameDropped={QA_STATS['ocr_single_frame_dropped']} | "
+            f"HUDDropped={QA_STATS['ocr_hud_dropped']} | LowConfDropped={QA_STATS['ocr_low_conf_dropped']} | "
+            f"SingingSpans={len(singing_spans)} | LoopsDropped={QA_STATS['loop_dropped']} | "
+            f"PitchOverrides={QA_STATS['role_pitch_overrides']} | OverlapTrimmed={QA_STATS['overlap_trimmed']} | "
+            f"TTSOk={QA_STATS['tts_ok']} | TTSFail={QA_STATS['tts_failed']} ===\n"
         )
         if singing_spans:
             f.write(f"Verified singing spans restored: {singing_spans}\n")
@@ -2388,71 +2623,90 @@ def _decode_mp3_to_pcm(raw_mp3, sr_target=24000, af=None, max_dur=None):
     return np.frombuffer(res.stdout[:n_bytes], dtype=np.float32).copy() if n_bytes > 0 else None
 
 
-async def tts_one(text, out_mp3, role=None):
+async def tts_one(text, out_mp3, role=None, timeout_sec=TTS_TIMEOUT_SEC, retries=TTS_RETRIES):
     clean = clean_tts_text(text)
     if not clean or not SPEAKABLE_RE.search(clean):
         return False
     voice = VOICE_CAST.get(TARGET_LANG, VOICE_CAST["en"]).get(role, VOICE) if role else VOICE
     rate, pitch = ROLE_PROSODY.get(role, ("+0%", "+0Hz")) if role else ("+0%", "+0Hz")
-    for attempt in range(TTS_RETRIES):
+    for attempt in range(retries):
         try:
             try:
-                await asyncio.wait_for(edge_tts.Communicate(clean, voice, rate=rate, pitch=pitch).save(out_mp3), timeout=TTS_TIMEOUT_SEC)
+                await asyncio.wait_for(edge_tts.Communicate(clean, voice, rate=rate, pitch=pitch).save(out_mp3), timeout=timeout_sec)
             except Exception:
-                await asyncio.wait_for(edge_tts.Communicate(clean, voice).save(out_mp3), timeout=TTS_TIMEOUT_SEC)
+                await asyncio.sleep(0.5)
+                await asyncio.wait_for(edge_tts.Communicate(clean, voice).save(out_mp3), timeout=timeout_sec)
             if os.path.exists(out_mp3) and os.path.getsize(out_mp3) >= 400:
                 return True
         except Exception as e:
-            print(f"[TTS Warning] attempt {attempt + 1}/{TTS_RETRIES}: {e}")
+            print(f"[TTS Warning] attempt {attempt + 1}/{retries}: {e}")
         if os.path.exists(out_mp3):
             try:
                 os.remove(out_mp3)
             except OSError:
                 pass
-        await asyncio.sleep(0.6 * (attempt + 1))
+        await asyncio.sleep(1.2 * (attempt + 1))
     return False
 
 
 async def _tts_batch_async(segments, temp_dir, concurrency=TTS_CONCURRENCY):
-    sem = asyncio.Semaphore(concurrency)
-    results, done, ok_count, consec_fail, abort_tts = {}, 0, 0, 0, False
+    results, done, ok_count, consec_fail = {}, 0, 0, 0
+    failed_indices = []
     total = len(segments)
+    sem = asyncio.Semaphore(concurrency)
 
-    async def worker(idx, seg):
-        nonlocal done, ok_count, consec_fail, abort_tts
-        if abort_tts:
-            results[idx] = ""
-            return
+    async def worker(idx, seg, is_retry=False):
+        nonlocal done, ok_count, consec_fail
         text = seg.get("text", "")
         if (KEEP_ORIGINAL_SINGING and seg.get("is_singing_verified")) or not text or not SPEAKABLE_RE.search(clean_tts_text(text)):
             results[idx] = ""
-            done += 1
+            if not is_retry:
+                done += 1
             return
         raw_mp3 = os.path.join(temp_dir, f"s_{idx:05d}.mp3")
+        t_out = (TTS_TIMEOUT_SEC + 10) if is_retry else TTS_TIMEOUT_SEC
+        r_cnt = 2 if is_retry else TTS_RETRIES
         async with sem:
-            if abort_tts or time.time() >= DEADLINE_TS:
+            if time.time() >= DEADLINE_TS:
                 results[idx] = ""
                 return
-            ok = await tts_one(text, raw_mp3, role=seg.get("role"))
-        results[idx] = raw_mp3 if ok else ""
-        done += 1
+            if is_retry:
+                await asyncio.sleep(0.3)
+            ok = await tts_one(text, raw_mp3, role=seg.get("role"), timeout_sec=t_out, retries=r_cnt)
         if ok:
+            results[idx] = raw_mp3
             ok_count += 1
             consec_fail = 0
         else:
-            consec_fail += 1
-            if consec_fail >= 30:
-                abort_tts = True
-        if done % 100 == 0 or done == total:
-            msg = f"{done}/{total} lines ready (OK: {ok_count})"
-            set_status("tts", msg)
-            print(f"[TTS Progress] {msg}")
+            results[idx] = ""
+            if not is_retry:
+                failed_indices.append(idx)
+                consec_fail += 1
+                if consec_fail % 12 == 0:
+                    print(f"[TTS Throttle] {consec_fail} consecutive failures -> cooling down 8s...")
+                    await asyncio.sleep(8.0)
+        if not is_retry:
+            done += 1
+            if done % 100 == 0 or done == total:
+                msg = f"{done}/{total} lines ready (OK: {ok_count}, pending retry: {len(failed_indices)})"
+                set_status("tts", msg)
+                print(f"[TTS Progress] {msg}")
 
     for start_i in range(0, total, 100):
         check_deadline("edge-tts generation")
-        if abort_tts:
-            break
-        await asyncio.gather(*(worker(start_i + k, seg) for k, seg in enumerate(segments[start_i:start_i + 100])))
+        await asyncio.gather(*(worker(start_i + k, seg, is_retry=False) for k, seg in enumerate(segments[start_i:start_i + 100])))
+
+    # Pass 2: slow recovery retry for any lines that failed in Pass 1 (prevents silent gaps!)
+    if failed_indices and time.time() < DEADLINE_TS:
+        print(f"[TTS Retry Pass 2] Retrying {len(failed_indices)} failed line(s) at concurrency=2...")
+        sem = asyncio.Semaphore(2)
+        await asyncio.sleep(2.5)
+        for start_r in range(0, len(failed_indices), 40):
+            check_deadline("edge-tts retry pass 2")
+            chunk_ids = failed_indices[start_r:start_r + 40]
+            await asyncio.gather(*(worker(idx, segments[idx], is_retry=True) for idx in chunk_ids))
+            if start_r + 40 < len(failed_indices):
+                await asyncio.sleep(1.5)
     return results
 
 
@@ -2508,11 +2762,11 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
         return
 
     segments = sorted(segments, key=lambda x: x["start"])
-    print(f"Generating {len(segments)} Edge-TTS multi-voice lines (zero-overlap timeline)...")
+    print(f"Generating {len(segments)} Edge-TTS multi-voice lines (zero-overlap timeline + retry pass)...")
     mp3_map = asyncio.run(_tts_batch_async(segments, temp_dir, concurrency=TTS_CONCURRENCY))
 
     num_segs, tts_ok, tts_fail, prev_end_sample = len(segments), 0, 0, 0
-    fade_len, fade_tail_cut, gap_30ms, max_shift = int(0.010 * sr_target), int(0.035 * sr_target), int(0.030 * sr_target), int(0.300 * sr_target)
+    fade_len, fade_tail_cut, gap_30ms, max_shift = int(0.010 * sr_target), int(0.050 * sr_target), int(0.030 * sr_target), int(0.400 * sr_target)
     workers = max(2, os.cpu_count() or 2)
 
     for b_start in range(0, num_segs, 100):
@@ -2550,6 +2804,8 @@ def build_synced_audio_track(segments, total_dur, out_wav, temp_dir):
                 else:
                     tts_fail += 1
 
+    QA_STATS["tts_ok"] = tts_ok
+    QA_STATS["tts_failed"] = tts_fail
     np.clip(timeline, -0.98, 0.98, out=timeline)
     sf.write(out_wav, timeline, sr_target, subtype="PCM_16")
     print(f"[TTS Summary] OK: {tts_ok}, Failed/Skipped: {tts_fail}, Overlaps trimmed: {QA_STATS['overlap_trimmed']}")
@@ -2707,15 +2963,15 @@ def process_one_part(part_mp4, part_num, total_parts, youtube):
 
     with open(script_path, "w", encoding="utf-8") as f:
         json.dump(translated_segs, f, ensure_ascii=False, indent=2)
-    write_qa_report(translated_segs, glossary, all_singing_spans, os.path.join(OUTPUT_DIR, f"qa_report_{TARGET_LANG}_part_{part_num}.txt"))
     print(f"[Stage Time] Script ready in {(time.time() - t0) / 60:.1f} min | verified singing spans={len(all_singing_spans)}")
 
-    # Stage 5: Edge-TTS + Zero-Overlap Assembly
+    # Stage 5: Edge-TTS + Zero-Overlap Assembly (with retry pass)
     set_status("tts", f"part {part_num}")
     t0 = time.time()
     merged_audio = os.path.join(part_dir, "merged_dub.wav")
     build_synced_audio_track(translated_segs, v_dur, merged_audio, temp_dir)
     shutil.rmtree(temp_dir, ignore_errors=True)
+    write_qa_report(translated_segs, glossary, all_singing_spans, os.path.join(OUTPUT_DIR, f"qa_report_{TARGET_LANG}_part_{part_num}.txt"))
     print(f"[Stage Time] Edge-TTS done in {(time.time() - t0) / 60:.1f} min")
 
     # Stage 6: Audio Mix + Verified Singing Restore + Video Mux
@@ -2803,7 +3059,8 @@ def main():
     try:
         set_status("init", "")
         print(
-            f"[Config] SUB_SOURCE={SUB_SOURCE} (OCR_FPS={OCR_FPS}, CROP_Y={SUB_CROP_Y_START}-{SUB_CROP_Y_END}), "
+            f"[Config] SUB_SOURCE={SUB_SOURCE} (OCR_FPS={OCR_FPS}, MIN_FRAMES={OCR_MIN_FRAMES}, "
+            f"GAP_BRIDGE={OCR_MAX_GAP_FRAMES}, CROP_Y={SUB_CROP_Y_START}-{SUB_CROP_Y_END}), "
             f"PART_MIN={PART_MINUTES}, SEP={USE_SEPARATOR}, BG_VOL={BG_VOLUME}, "
             f"PITCH_GUARD={USE_PITCH_GUARD}, KEEP_SINGING={KEEP_ORIGINAL_SINGING}"
         )
