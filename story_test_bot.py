@@ -52,9 +52,9 @@ OCR_MIN_FRAMES = max(1, min(5, int(os.environ.get("OCR_MIN_FRAMES", "2").strip()
 OCR_MAX_GAP_FRAMES = max(0, min(2, int(os.environ.get("OCR_MAX_GAP_FRAMES", "1").strip() or "1")))
 OCR_WORD_MIN_CONF = float(os.environ.get("OCR_WORD_MIN_CONF", "38").strip() or "38")
 OCR_LINE_MIN_CONF = float(os.environ.get("OCR_LINE_MIN_CONF", "48").strip() or "48")
-SUB_CROP_Y_START = max(0.45, min(0.90, float(os.environ.get("SUB_CROP_Y_START", "0.68"))))
-SUB_CROP_Y_END = max(0.80, min(1.00, float(os.environ.get("SUB_CROP_Y_END", "0.97"))))
-SUB_CROP_X_MARGIN = max(0.0, min(0.15, float(os.environ.get("SUB_CROP_X_MARGIN", "0.03"))))
+SUB_CROP_Y_START = max(0.45, min(0.90, float(os.environ.get("SUB_CROP_Y_START", "0.68").strip() or "0.68")))
+SUB_CROP_Y_END = max(0.80, min(1.00, float(os.environ.get("SUB_CROP_Y_END", "0.97").strip() or "0.97")))
+SUB_CROP_X_MARGIN = max(0.0, min(0.15, float(os.environ.get("SUB_CROP_X_MARGIN", "0.03").strip() or "0.03")))
 OCR_MIN_LINES_FOR_5MIN = 10
 
 _raw_start_part = os.environ.get("START_PART", "1").strip()
@@ -64,12 +64,12 @@ MAX_PARTS_PER_RUN = 1  # Har run mein 1 part (safe finish)
 PART_MINUTES = max(10, min(120, int(os.environ.get("PART_MINUTES", "30").strip() or "30")))
 PART_SEC = PART_MINUTES * 60
 
-MAX_ATEMPO = float(os.environ.get("MAX_ATEMPO", "1.45"))
-TTS_CONCURRENCY = max(1, min(6, int(os.environ.get("TTS_CONCURRENCY", "4"))))
-TTS_TIMEOUT_SEC = max(10, min(60, int(os.environ.get("TTS_TIMEOUT_SEC", "25"))))
-TTS_RETRIES = max(1, min(4, int(os.environ.get("TTS_RETRIES", "3"))))
-CMD_TIMEOUT_SEC = max(120, int(os.environ.get("CMD_TIMEOUT_SEC", "1800")))
-MAX_RUNTIME_MIN = max(30, int(os.environ.get("MAX_RUNTIME_MIN", "325")))
+MAX_ATEMPO = float(os.environ.get("MAX_ATEMPO", "1.45").strip() or "1.45")
+TTS_CONCURRENCY = max(1, min(6, int(os.environ.get("TTS_CONCURRENCY", "4").strip() or "4")))
+TTS_TIMEOUT_SEC = max(10, min(60, int(os.environ.get("TTS_TIMEOUT_SEC", "25").strip() or "25")))
+TTS_RETRIES = max(1, min(4, int(os.environ.get("TTS_RETRIES", "3").strip() or "3")))
+CMD_TIMEOUT_SEC = max(120, int(os.environ.get("CMD_TIMEOUT_SEC", "1800").strip() or "1800"))
+MAX_RUNTIME_MIN = max(30, int(os.environ.get("MAX_RUNTIME_MIN", "325").strip() or "325"))
 DEADLINE_TS = RUN_START_TS + MAX_RUNTIME_MIN * 60
 
 USE_SEPARATOR = os.environ.get("USE_SEPARATOR", "1").strip() == "1"
@@ -79,15 +79,15 @@ USE_PITCH_GUARD = os.environ.get("USE_PITCH_GUARD", "1").strip() == "1"
 USE_AUTO_DUCKING = os.environ.get("USE_AUTO_DUCKING", "1").strip() == "1"
 DEMUCS_MODEL = os.environ.get("DEMUCS_MODEL", "htdemucs").strip()
 DEMUCS_CHUNK_SEC = 300
-BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.45")) if USE_SEPARATOR else 0.0
-DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.65"))
+BG_VOLUME = float(os.environ.get("BG_VOLUME", "0.45").strip() or "0.45") if USE_SEPARATOR else 0.0
+DUB_VOLUME = float(os.environ.get("DUB_VOLUME", "1.65").strip() or "1.65")
 SKIP_UNTRANSLATED_TTS = os.environ.get("SKIP_UNTRANSLATED_TTS", "1").strip() == "1"
 
 WORK_DIR = "work_dub"
 OUTPUT_DIR = os.path.join(WORK_DIR, "output")
 
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "small").strip()
-WHISPER_BEAM_SIZE = max(1, min(5, int(os.environ.get("WHISPER_BEAM_SIZE", "5"))))
+WHISPER_BEAM_SIZE = max(1, min(5, int(os.environ.get("WHISPER_BEAM_SIZE", "5").strip() or "5")))
 WORD_TIMESTAMPS = os.environ.get("WORD_TIMESTAMPS", "1").strip() == "1"
 WHISPER_MODEL = None
 DETECTED_SRC_LANG = "en" if SUB_SOURCE == "ocr" else ("zh" if SRC_LANG == "zh" else "auto")
@@ -144,8 +144,8 @@ VALID_ROLES = set(VOICE_CAST["en"].keys())
 _env_gemini_models = os.environ.get("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite").strip()
 GEMINI_MODELS = [m.strip() for m in _env_gemini_models.split(",") if m.strip()]
 
-TRANSLATE_BATCH_SIZE = max(10, min(40, int(os.environ.get("TRANSLATE_BATCH_SIZE", "30"))))
-TRANSLATE_LINE_RETRIES = max(1, min(2, int(os.environ.get("TRANSLATE_LINE_RETRIES", "1"))))
+TRANSLATE_BATCH_SIZE = max(10, min(40, int(os.environ.get("TRANSLATE_BATCH_SIZE", "30").strip() or "30")))
+TRANSLATE_LINE_RETRIES = max(1, min(2, int(os.environ.get("TRANSLATE_LINE_RETRIES", "1").strip() or "1")))
 MAX_SINGLE_AI_PER_BATCH = 6
 AI_TIMEOUT_SEC = 35
 FALLBACK_TIMEOUT_SEC = 12
@@ -2146,9 +2146,12 @@ def translate_all_segments(segments, glossary, text_is_english=False, batch_size
             )
             if ai_row and ai_row.get("is_singing") and KEEP_ORIGINAL_SINGING:
                 sing_count += 1
+                sing_txt = enforce_translation_rules(src, ai_row.get("text", ""))
+                if not sing_txt and not has_cjk(src) and TARGET_LANG == "en":
+                    sing_txt = src
                 batch_resolved.append({
                     "start": seg["start"], "end": seg["end"], "src_text": src,
-                    "text": enforce_translation_rules(src, ai_row.get("text", "")),
+                    "text": sing_txt,
                     "role": final_role, "f0": seg.get("f0"), "f0_cnt": int(seg.get("f0_cnt", 0)), "is_singing": True, "source": provider_used,
                 })
                 continue
@@ -3106,3 +3109,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
