@@ -109,12 +109,9 @@ jobs:
       - name: Verify script & imports
         run: |
           python -m py_compile story_test_bot.py
-          python -c "import cv2, shutil, faster_whisper, edge_tts, gdown, soundfile, numpy; assert shutil.which('tesseract'), 'tesseract missing'; print('CORE_AND_OCR_OK', cv2.__version__)"
+          python -c "import cv2, shutil, requests, faster_whisper, edge_tts, gdown, soundfile, numpy, googleapiclient.discovery, googleapiclient.http, google.oauth2.credentials, google.auth.transport.requests; from PIL import Image, ImageDraw, ImageFont; assert shutil.which('tesseract'), 'tesseract missing'; print('CORE_AND_OCR_OK', cv2.__version__)"
           if [ "${{ github.event.inputs.use_separator }}" = "1" ]; then
             python -c "import torch, torchaudio, demucs, demucs.pretrained, demucs.apply; print('DEMUCS_OK', torch.__version__)"
-          fi
-          if [ "${{ github.event.inputs.upload_to_youtube }}" = "1" ]; then
-            python -c "import googleapiclient.discovery, google.oauth2.credentials; print('YOUTUBE_API_OK')"
           fi
 
       - name: Run Auto-Dubbing Bot
@@ -124,9 +121,13 @@ jobs:
           LANGUAGE: ${{ github.event.inputs.target_lang }}
           SUB_SOURCE: ${{ github.event.inputs.sub_source }}
           OCR_LANG: "en"
-          OCR_FPS: "4"
-          SUB_CROP_Y_START: "0.74"
-          SUB_CROP_Y_END: "0.98"
+          OCR_FPS: "5"
+          OCR_MIN_FRAMES: "2"
+          OCR_MAX_GAP_FRAMES: "1"
+          OCR_WORD_MIN_CONF: "38"
+          OCR_LINE_MIN_CONF: "48"
+          SUB_CROP_Y_START: "0.68"
+          SUB_CROP_Y_END: "0.97"
           SUB_CROP_X_MARGIN: "0.03"
           SRC_LANG: ${{ github.event.inputs.src_lang }}
           WHISPER_MODEL: ${{ github.event.inputs.whisper_model }}
@@ -144,8 +145,8 @@ jobs:
           DUB_VOLUME: "1.65"
           MAX_ATEMPO: "1.45"
           TTS_CONCURRENCY: "4"
-          TTS_TIMEOUT_SEC: "20"
-          TTS_RETRIES: "2"
+          TTS_TIMEOUT_SEC: "25"
+          TTS_RETRIES: "3"
           TRANSLATE_BATCH_SIZE: "30"
           TRANSLATE_LINE_RETRIES: "1"
           SKIP_UNTRANSLATED_TTS: "1"
@@ -158,6 +159,7 @@ jobs:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           TOKEN_JSON_2: ${{ secrets.TOKEN_JSON_2 }}
+          GLOSSARY_EXTRA_JSON: ${{ secrets.GLOSSARY_EXTRA_JSON }}
         run: python story_test_bot.py
 
       - name: Upload dubbed video, scripts & logs to Artifacts
@@ -171,3 +173,4 @@ jobs:
             work_dub/output/
             work_dub/failure_report.json
             work_dub/failure_summary.txt
+
